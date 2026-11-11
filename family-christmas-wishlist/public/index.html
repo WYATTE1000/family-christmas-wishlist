@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Family Christmas Wishlist</title>
+  <meta name="description" content="Add your Christmas wishes and see what everyone else is hoping for.">
+  <meta property="og:title" content="Family Christmas Wishlist">
+  <meta property="og:description" content="Add your Christmas wishes and see what everyone else is hoping for.">
+  <meta property="og:image" content="/apple-touch-icon.png">
+  <meta name="theme-color" content="#0E3B2F">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Wishlist">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="preload" href="/fonts/grandstander-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-screen="loading">
+  <canvas id="snow" aria-hidden="true"></canvas>
+
+  <header class="masthead">
+    <svg class="garland" viewBox="0 0 400 64" aria-hidden="true" focusable="false">
+      <path class="garland-string" d="M-4 6 Q 70 40 140 20 T 270 22 T 404 6" fill="none"/>
+      <g class="garland-drops">
+        <line x1="42" y1="23" x2="42" y2="34"/><line x1="112" y1="25" x2="112" y2="40"/>
+        <line x1="200" y1="17" x2="200" y2="30"/><line x1="288" y1="25" x2="288" y2="40"/>
+        <line x1="358" y1="23" x2="358" y2="34"/>
+      </g>
+      <circle class="bulb red" cx="42" cy="41" r="8"/>
+      <circle class="bulb gold" cx="112" cy="48" r="9"/>
+      <circle class="bulb snow" cx="200" cy="37" r="8"/>
+      <circle class="bulb gold" cx="288" cy="48" r="9"/>
+      <circle class="bulb red" cx="358" cy="41" r="8"/>
+    </svg>
+    <h1 class="title">Family Christmas Wishlist</h1>
+    <div class="candy-cane" aria-hidden="true"></div>
+  </header>
+
+  <main id="app" tabindex="-1">
+    <p class="loading-note">Unwrapping the lists…</p>
+  </main>
+
+  <nav id="tabs" class="tabs" aria-label="Lists" hidden>
+    <button type="button" class="tab" data-view="mine">My list</button>
+    <button type="button" class="tab" data-view="everyone">Everyone's lists</button>
+  </nav>
+
+  <dialog id="sheet" class="sheet" aria-labelledby="sheet-title"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="photo-input" accept="image/*" hidden>
+
+  <noscript><p class="loading-note">This wishlist needs JavaScript turned on.</p></noscript>
+  <script src="/app.js"></script>
+</body>
+</html>

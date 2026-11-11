@@ -1,0 +1,872 @@
+/* Family Christmas Wishlist - browser side. Plain JavaScript, no build step. */
+(() => {
+  'use strict';
+
+  // ----------------------------------------------------------- helpers -----
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const app = $('#app');
+  const tabs = $('#tabs');
+  const sheet = $('#sheet');
+  const toastBox = $('#toast');
+  const photoInput = $('#photo-input');
+
+  /** Build a DOM node. User text always goes in as text, never as HTML. */
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value == null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else if (key === 'value') node.value = value;
+      else if (value === true) node.setAttribute(key, '');
+      else node.setAttribute(key, value);
+    }
+    for (const child of children.flat()) {
+      if (child == null || child === false) continue;
+      node.append(child.nodeType ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  const storage = {
+    get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { value == null ? localStorage.removeItem(key) : localStorage.setItem(key, value); } catch { /* private mode */ } },
+  };
+  const session = {
+    get(key) { try { return sessionStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { value == null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value); } catch { /* private mode */ } },
+  };
+
+  let adminToken = session.get('wishlist.admin');
+
+  async function api(path, { method = 'GET', body, admin = false } = {}) {
+    const headers = {};
+    if (body) headers['Content-Type'] = 'application/json';
+    if (admin) headers.Authorization = `Bearer ${adminToken}`;
+    let res;
+    try {
+      res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    } catch {
+      throw new Error("Can't reach the wishlist. Check your connection and try again.");
+    }
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || 'Something went wrong. Try again.');
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  let toastTimer;
+  function toast(message, bad = false) {
+    toastBox.textContent = message;
+    toastBox.className = `toast show${bad ? ' bad' : ''}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastBox.className = 'toast'; }, bad ? 5000 : 2600);
+  }
+
+  const possessive = (name) => (/s$/i.test(name) ? `${name}'` : `${name}'s`);
+  const plural = (n, word, many) => `${n} ${n === 1 ? word : many || `${word}s`}`;
+
+  function hostOf(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
+  }
+
+  function safeHref(url) {
+    try {
+      const u = new URL(url);
+      return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+    } catch { return null; }
+  }
+
+  function shortDate(iso) {
+    if (!iso) return '';
+    return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  // ------------------------------------------------------------- state -----
+
+  let state = { people: [], items: [], features: {} };
+  let lastJson = '';
+  let me = storage.get('wishlist.me');
+  let view = 'mine';
+  let loaded = false;
+
+  async function refresh(force = false) {
+    const data = await api(`/api/state${me ? `?viewer=${encodeURIComponent(me)}` : ''}`);
+    const json = JSON.stringify(data);
+    if (!force && json === lastJson) return;
+    lastJson = json;
+    state = data;
+    loaded = true;
+    if (me && !state.people.some((p) => p.id === me)) setMe(null);
+    if (!isAdminRoute()) render();
+  }
+
+  function setMe(id) {
+    me = id;
+    storage.set('wishlist.me', id);
+  }
+
+  const isAdminRoute = () => location.hash === '#admin';
+
+  function render() {
+    if (isAdminRoute()) return renderAdmin();
+    if (!loaded) return;
+    if (!me) return renderPicker();
+    renderMain();
+  }
+
+  function footer() {
+    return el('p', { class: 'page-foot' },
+      el('button', { class: 'link-button', type: 'button', onclick: () => { location.hash = '#admin'; }, text: 'Organizer' }));
+  }
+
+  // ------------------------------------------------------- name picker -----
+
+  function ornament(index, letter, extra = '') {
+    return el('span', { class: `ornament b${index % 4} ${extra}`.trim(), 'aria-hidden': 'true', text: letter });
+  }
+  const initial = (name) => (Array.from(name.trim())[0] || '?').toUpperCase();
+
+  function renderPicker() {
+    document.body.dataset.screen = 'pick';
+    tabs.hidden = true;
+    const tiles = state.people.map((person, index) => el('li', null,
+      el('button', { class: 'ornament-tile', type: 'button', onclick: () => choose(person.id) },
+        ornament(index, initial(person.name)),
+        el('span', { class: 'ornament-name', text: person.name }))));
+    tiles.push(el('li', null,
+      el('button', { class: 'ornament-tile', type: 'button', onclick: openAddName },
+        el('span', { class: 'ornament add', 'aria-hidden': 'true', text: '+' }),
+        el('span', { class: 'ornament-name', text: 'Add my name' }))));
+    app.replaceChildren(
+      el('section', { class: 'picker' },
+        el('h2', { class: 'picker-title', text: "Who's making a list?" }),
+        el('p', { class: 'picker-help', text: state.people.length ? "Tap your name. If it's not here, add it." : 'Be the first. Add your name to start.' }),
+        el('ul', { class: 'ornaments' }, tiles)),
+      footer());
+  }
+
+  async function choose(id) {
+    setMe(id);
+    view = 'mine';
+    window.scrollTo(0, 0);
+    try { await refresh(true); } catch (err) { toast(err.message, true); render(); }
+  }
+
+  function openAddName() {
+    const input = el('input', { id: 'new-name', type: 'text', maxlength: '40', autocomplete: 'off', autocapitalize: 'words', enterkeyhint: 'done', placeholder: 'Grandma Linda' });
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: 'Add my name' });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'new-name', text: 'Your name, the way the family says it' }), input),
+      error,
+      el('div', { class: 'form-buttons' }, submit,
+        el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Cancel' })));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const name = input.value.trim();
+      if (!name) { error.textContent = 'Type a name first.'; input.focus(); return; }
+      submit.disabled = true;
+      try {
+        const { person, existed } = await api('/api/people', { method: 'POST', body: { name } });
+        closeSheet();
+        await choose(person.id);
+        toast(existed ? `Welcome back, ${person.name}` : `Welcome, ${person.name}`);
+      } catch (err) {
+        error.textContent = err.message;
+        submit.disabled = false;
+      }
+    });
+    openSheet('Add your name', form);
+    input.focus();
+  }
+
+  // --------------------------------------------------------- main view -----
+
+  function renderMain() {
+    document.body.dataset.screen = 'main';
+    const index = state.people.findIndex((p) => p.id === me);
+    const person = state.people[index];
+    tabs.hidden = false;
+    for (const tab of tabs.querySelectorAll('.tab')) {
+      if (tab.dataset.view === view) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+    }
+    const who = el('div', { class: 'who' },
+      ornament(index, initial(person.name), 'mini'),
+      el('div', { class: 'who-text' }, el('p', { class: 'who-name', text: `Hi, ${person.name}` })),
+      el('button', { class: 'link-button', type: 'button', onclick: () => { setMe(null); lastJson = ''; refresh(true).catch(() => render()); window.scrollTo(0, 0); }, text: `Not ${person.name}?` }));
+    app.replaceChildren(who, view === 'mine' ? mineView(person) : everyoneView(person), footer());
+  }
+
+  tabs.addEventListener('click', (event) => {
+    const tab = event.target.closest('.tab');
+    if (!tab || tab.dataset.view === view) return;
+    view = tab.dataset.view;
+    window.scrollTo(0, 0);
+    render();
+  });
+
+  function way(icon, label, sub, onclick) {
+    return el('button', { class: 'way', type: 'button', onclick },
+      el('span', { class: 'way-icon', 'aria-hidden': 'true', text: icon }),
+      el('span', null, el('span', { class: 'way-label', text: label }), el('span', { class: 'way-sub', text: sub })));
+  }
+
+  function mineView(person) {
+    const mine = state.items.filter((item) => item.personId === person.id);
+    const list = mine.length
+      ? el('ul', { class: 'wishes' }, mine.map((item) => wishCard(item, 'mine')))
+      : el('p', { class: 'empty', text: 'Your list is empty. Add your first wish above.' });
+    return el('div', null,
+      el('h2', { class: 'section-title', text: 'Add a wish' }),
+      el('div', { class: 'add-ways' },
+        way('🔗', 'Paste a link', 'From Amazon, Target, anywhere', startLink),
+        way('📷', 'Add a photo or screenshot', "We'll read it for you", () => photoInput.click()),
+        way('✏️', 'Type an idea', 'A few words is plenty', () => openWishForm({ source: 'idea' }))),
+      el('h2', { class: 'section-title' }, 'Your list', mine.length ? el('span', { class: 'count', text: plural(mine.length, 'wish', 'wishes') }) : null),
+      list);
+  }
+
+  function everyoneView(person) {
+    // Lists with wishes first, then alphabetical, so shoppers don't scroll past empty ones.
+    const hasWishes = (p) => (state.items.some((item) => item.personId === p.id) ? 0 : 1);
+    const others = state.people.filter((p) => p.id !== person.id).sort((a, b) => hasWishes(a) - hasWishes(b) || a.name.localeCompare(b.name));
+    const sections = others.map((p) => personSection(p, false));
+    sections.push(personSection(person, true));
+    return el('div', null,
+      el('h2', { class: 'section-title', text: "Everyone's lists" }),
+      el('p', { class: 'how-claims', text: "Buying something? Tap “Claim this gift” so nobody doubles up. The person it's for never sees claims on their own list." }),
+      others.length ? null : el('p', { class: 'empty', text: 'Nobody else has joined yet. Send them the link.' }),
+      sections);
+  }
+
+  function personSection(person, own) {
+    const items = state.items.filter((item) => item.personId === person.id);
+    return el('section', { class: `person${own ? ' own' : ''}` },
+      el('h3', { class: 'gift-tag' },
+        el('span', { class: 'gift-tag-name', text: own ? 'Your list' : `For ${person.name}` }),
+        el('span', { class: 'gift-tag-count', text: items.length ? plural(items.length, 'wish', 'wishes') : '' })),
+      items.length
+        ? el('ul', { class: 'wishes' }, items.map((item) => wishCard(item, own ? 'own-preview' : 'shop', person)))
+        : el('p', { class: 'empty', text: own ? "You haven't added anything yet." : `${person.name} hasn't added anything yet.` }));
+  }
+
+  function thumbFor(item) {
+    const href = item.image ? safeHref(new URL(item.image, location.href).href) : null;
+    const box = el(href ? 'a' : 'div', { class: 'thumb', href, target: href ? '_blank' : null, rel: href ? 'noopener noreferrer' : null, 'aria-label': href ? 'Open the picture' : null });
+    if (href) {
+      const img = el('img', { src: item.image, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
+      img.addEventListener('error', () => { box.replaceChildren('🎁'); box.removeAttribute('href'); });
+      box.append(img);
+    } else {
+      box.append('🎁');
+    }
+    return box;
+  }
+
+  function wishCard(item, mode, owner) {
+    const href = item.url ? safeHref(item.url) : null;
+    const text = el('div', { class: 'wish-text' },
+      el('h4', { class: 'wish-title', text: item.title }),
+      item.price ? el('p', { class: 'wish-price', text: item.price }) : null,
+      item.notes ? el('p', { class: 'wish-notes', text: item.notes }) : null,
+      href ? el('a', { class: 'shop-link', href, target: '_blank', rel: 'noopener noreferrer', text: `See it on ${hostOf(href)}` }) : null);
+    const card = el('li', { class: 'wish' }, el('div', { class: 'wish-main' }, thumbFor(item), text));
+
+    if (mode === 'mine') {
+      card.append(el('div', { class: 'wish-actions' },
+        el('button', { class: 'btn quiet small', type: 'button', onclick: () => openWishForm({ source: item.source }, item), text: 'Edit' })));
+    } else if (mode === 'shop') {
+      // `item.claim` only exists on other people's wishes; the server never sends it for your own.
+      if (item.removed) card.append(el('p', { class: 'removed-note', text: `${owner.name} took this off their list.` }));
+      if (item.claim) {
+        card.classList.add('claimed');
+        card.append(item.claim.mine
+          ? el('div', { class: 'claim-band mine' }, el('span', { text: "You're buying this" }),
+            el('button', { class: 'link-button', type: 'button', onclick: (e) => claim(item, false, e.currentTarget), text: 'Undo' }))
+          : el('div', { class: 'claim-band' }, el('span', { text: `Claimed by ${item.claim.by}` })));
+      } else if (!item.removed) {
+        card.append(el('div', { class: 'wish-actions' },
+          el('button', { class: 'btn green block', type: 'button', onclick: (e) => claim(item, true, e.currentTarget), text: 'Claim this gift' })));
+      }
+    }
+    return card;
+  }
+
+  async function claim(item, on, button) {
+    button.disabled = true;
+    try {
+      await api(`/api/items/${item.id}/claim`, { method: on ? 'POST' : 'DELETE', body: { viewer: me } });
+      toast(on ? 'Claimed. It stays a surprise.' : 'Claim undone');
+    } catch (err) {
+      toast(err.message, true);
+    }
+    refresh(true).catch(() => {});
+  }
+
+  // -------------------------------------------------------------- sheet -----
+
+  let flow = 0; // bumps whenever the sheet changes hands, so slow lookups can't pop up late
+
+  function openSheet(title, body, hint) {
+    sheet.replaceChildren(el('div', { class: 'sheet-inner' },
+      el('div', { class: 'sheet-head' },
+        el('h2', { class: 'sheet-title', id: 'sheet-title', text: title }),
+        el('button', { class: 'sheet-close', type: 'button', 'aria-label': 'Close', onclick: closeSheet, text: '✕' })),
+      hint ? el('p', { class: 'sheet-hint', text: hint }) : null,
+      body));
+    if (!sheet.open) sheet.showModal();
+    sheet.scrollTop = 0;
+  }
+
+  function closeSheet() {
+    flow += 1;
+    if (sheet.open) sheet.close();
+    sheet.replaceChildren();
+  }
+  sheet.addEventListener('close', () => { flow += 1; });
+
+  function working(title, message, sub, previewSrc) {
+    openSheet(title, el('div', null,
+      previewSrc ? el('div', { class: 'preview-photo' }, el('img', { src: previewSrc, alt: 'Your photo' })) : null,
+      el('div', { class: 'working', role: 'status' },
+        el('p', { class: 'working-text', text: message }),
+        sub ? el('p', { class: 'working-sub', text: sub }) : null,
+        el('div', { class: 'cane-progress', 'aria-hidden': 'true' }))));
+  }
+
+  // ------------------------------------------------------- add: a link -----
+
+  function startLink() {
+    const input = el('input', { id: 'link-input', type: 'url', inputmode: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'go', placeholder: 'https://' });
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const canPaste = Boolean(navigator.clipboard && navigator.clipboard.readText);
+    const pasteButton = canPaste ? el('button', { class: 'btn green small', type: 'button', text: 'Paste', onclick: async () => {
+      try { const text = await navigator.clipboard.readText(); if (text) input.value = text.trim(); } catch { input.focus(); }
+    } }) : null;
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' },
+        el('label', { for: 'link-input', text: 'Paste the link here' }),
+        el('div', { class: 'field-row' }, input, pasteButton)),
+      error,
+      el('div', { class: 'form-buttons' },
+        el('button', { class: 'btn block', type: 'submit', text: 'Look it up' }),
+        el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Cancel' })));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const url = input.value.trim();
+      if (!url) { error.textContent = 'Paste a link first.'; input.focus(); return; }
+      lookUpLink(url);
+    });
+    openSheet('Paste a link', form, 'In the store app or website, tap Share, then Copy. Then paste it here.');
+    input.focus();
+  }
+
+  async function lookUpLink(url) {
+    working('Paste a link', 'Looking it up…', 'This takes a few seconds.');
+    const mine = flow;
+    let found;
+    try {
+      found = await api('/api/preview-link', { method: 'POST', body: { url } });
+    } catch (err) {
+      if (mine !== flow) return;
+      if (err.status === 400) { startLink(); $('#link-input').value = url; $('.form-error', sheet).textContent = err.message; return; }
+      found = { url, title: '', image: '', price: '', site: hostOf(url), complete: false };
+    }
+    if (mine !== flow) return;
+    const site = found.site || hostOf(found.url) || 'That site';
+    openWishForm({
+      source: 'link',
+      title: found.title,
+      price: found.price,
+      url: found.url,
+      imageUrl: found.image,
+      hint: found.complete
+        ? `Here's what we found on ${site}. Fix anything that's off.`
+        : found.title
+          ? `${site} wouldn't share the details, so this name is our best guess. Fix it if it's off.`
+          : `${site} wouldn't share the details. Type what it is and the link stays attached.`,
+    });
+  }
+
+  // ------------------------------------------------------ add: a photo -----
+
+  /** Shrinks a phone photo before upload: faster on cell data, and plenty for reading. */
+  function shrinkPhoto(file, maxSide = 1568) {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(objectUrl);
+        resolve(canvas.toDataURL('image/jpeg', 0.84));
+      };
+      img.onerror = () => { URL.revokeObjectURL(objectUrl); reject(new Error("That file isn't a picture we can open. Try a screenshot instead.")); };
+      img.src = objectUrl;
+    });
+  }
+
+  photoInput.addEventListener('change', async () => {
+    const file = photoInput.files && photoInput.files[0];
+    photoInput.value = '';
+    if (!file) return;
+    let image;
+    try {
+      image = await shrinkPhoto(file);
+    } catch (err) {
+      toast(err.message, true);
+      return;
+    }
+    working('Add a photo', 'Reading your photo…', 'Looking for the name and price.', image);
+    const mine = flow;
+    let read = { title: '', price: '', url: '', notes: '', read: false };
+    try {
+      read = await api('/api/read-photo', { method: 'POST', body: { image } });
+    } catch (err) {
+      if (mine !== flow) return;
+      if (err.status === 413 || err.status === 400) { closeSheet(); toast(err.message, true); return; }
+    }
+    if (mine !== flow) return;
+    openWishForm({
+      source: 'photo',
+      image,
+      title: read.title,
+      price: read.price,
+      url: read.url,
+      notes: read.notes,
+      hint: read.read
+        ? (read.confident === false ? "We're not sure about this one. Check the name before saving." : "Here's what we read from your photo. Fix anything that's off.")
+        : "We couldn't read this one. Type what it is and your photo stays attached.",
+    });
+  });
+
+  // ------------------------------------------- confirm / edit one wish -----
+
+  function tidyPrice(text) {
+    const value = text.trim();
+    return /^\d+([.,]\d{1,2})?$/.test(value) ? `$${value.replace(',', '.')}` : value;
+  }
+
+  function openWishForm(draft, existing) {
+    const editing = Boolean(existing);
+    const source = draft.source || 'idea';
+    const start = existing || draft;
+    const title = el('textarea', { id: 'wish-title', rows: '2', maxlength: '140', enterkeyhint: 'next', placeholder: 'Cozy slippers', value: start.title || '' });
+    const price = el('input', { id: 'wish-price', type: 'text', inputmode: 'decimal', maxlength: '40', autocomplete: 'off', placeholder: '$25', value: start.price || '' });
+    const link = el('input', { id: 'wish-link', type: 'url', inputmode: 'url', maxlength: '2000', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'https://', value: start.url || '' });
+    const notes = el('textarea', { id: 'wish-notes', rows: '3', maxlength: '500', placeholder: 'Size, color, anything helpful', value: start.notes || '' });
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const save = el('button', { class: 'btn block', type: 'submit', text: editing ? 'Save changes' : 'Save to my list' });
+    const optional = () => el('span', { class: 'optional', text: ' (optional)' });
+
+    const picture = editing ? existing.image : draft.image || draft.imageUrl;
+    let preview = null;
+    if (picture) {
+      const img = el('img', { src: picture, alt: 'Picture for this wish', referrerpolicy: 'no-referrer' });
+      preview = el('div', { class: 'preview-photo' }, img);
+      img.addEventListener('error', () => preview.remove());
+    }
+
+    let removeButton = null;
+    if (editing) {
+      let armed = false;
+      removeButton = el('button', { class: 'btn quiet block', type: 'button', text: 'Remove from my list', onclick: async () => {
+        if (!armed) { armed = true; removeButton.textContent = 'Tap again to remove'; return; }
+        removeButton.disabled = true;
+        try {
+          await api(`/api/items/${existing.id}`, { method: 'DELETE', body: { viewer: me } });
+          closeSheet();
+          toast('Removed from your list');
+          refresh(true).catch(() => {});
+        } catch (err) { error.textContent = err.message; removeButton.disabled = false; }
+      } });
+    }
+
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'wish-title', text: 'What is it?' }), title),
+      el('div', { class: 'field' }, el('label', { for: 'wish-price' }, 'Price', optional()), price),
+      el('div', { class: 'field' }, el('label', { for: 'wish-link' }, 'Link', optional()), link),
+      el('div', { class: 'field' }, el('label', { for: 'wish-notes' }, 'Notes', optional()), notes),
+      error,
+      el('div', { class: 'form-buttons' }, save,
+        el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Cancel' }),
+        removeButton));
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const fields = { title: title.value.trim(), price: tidyPrice(price.value), url: link.value.trim(), notes: notes.value.trim() };
+      if (!fields.title) { error.textContent = 'Give this wish a name so everyone knows what it is.'; title.focus(); return; }
+      save.disabled = true;
+      error.textContent = '';
+      try {
+        if (editing) {
+          await api(`/api/items/${existing.id}`, { method: 'PATCH', body: { viewer: me, ...fields } });
+        } else {
+          await api('/api/items', { method: 'POST', body: { personId: me, source, ...fields, image: draft.image || undefined, imageUrl: draft.imageUrl || undefined } });
+        }
+        closeSheet();
+        toast(editing ? 'Changes saved' : 'Saved to your list');
+        view = 'mine';
+        refresh(true).catch(() => {});
+      } catch (err) {
+        error.textContent = err.message;
+        save.disabled = false;
+      }
+    });
+
+    const heading = editing ? 'Edit this wish' : source === 'idea' ? 'Type an idea' : 'Does this look right?';
+    openSheet(heading, el('div', null, preview, form), editing ? null : draft.hint);
+    if (!editing && !title.value) title.focus();
+  }
+
+  // -------------------------------------------------------------- admin -----
+
+  let adminData = null;
+  const checks = new Map(); // itemId -> { status, mode, result, error, open }
+
+  function setAdminToken(token) {
+    adminToken = token;
+    session.set('wishlist.admin', token);
+  }
+
+  function leaveAdmin() {
+    history.replaceState(null, '', location.pathname + location.search);
+    adminData = null;
+    render();
+    if (!loaded) refresh(true).catch(() => {});
+  }
+
+  function renderAdminLogin(message) {
+    const input = el('input', { id: 'passcode', type: 'password', autocomplete: 'off', enterkeyhint: 'go' });
+    const error = el('p', { class: 'form-error', role: 'alert', text: message || '' });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: 'Open organizer view' });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'passcode', text: 'Organizer passcode' }), input),
+      error,
+      el('div', { class: 'form-buttons' }, submit,
+        el('button', { class: 'btn quiet block', type: 'button', onclick: leaveAdmin, text: 'Back to the wishlist' })));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      try {
+        const { token } = await api('/api/admin/login', { method: 'POST', body: { passcode: input.value } });
+        setAdminToken(token);
+        renderAdmin();
+      } catch (err) {
+        error.textContent = err.message;
+        submit.disabled = false;
+        input.select();
+      }
+    });
+    app.replaceChildren(el('section', { class: 'admin-login' }, el('h2', { text: 'Organizer view' }), form));
+    input.focus();
+  }
+
+  async function renderAdmin() {
+    document.body.dataset.screen = 'admin';
+    tabs.hidden = true;
+    if (!adminToken) return renderAdminLogin();
+    try {
+      adminData = await api(`/api/admin/items${me ? `?viewer=${encodeURIComponent(me)}` : ''}`, { admin: true });
+    } catch (err) {
+      if (err.status === 401) { setAdminToken(null); return renderAdminLogin(); }
+      if (!adminData) { app.replaceChildren(el('p', { class: 'empty', text: err.message })); return; }
+      toast(err.message, true);
+    }
+    if (!isAdminRoute()) return;
+    drawAdmin();
+  }
+
+  function drawAdmin() {
+    const { rows, people, priceSearch } = adminData;
+    const claimed = rows.filter((r) => r.claimedBy).length;
+    const meName = me && (people.find((p) => p.id === me) || {}).name;
+
+    const bar = el('div', { class: 'admin-bar' },
+      el('h2', { class: 'section-title', text: 'Organizer view' }),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'btn small', type: 'button', onclick: downloadCsv, text: 'Download CSV' }),
+      el('button', { class: 'btn small green', type: 'button', onclick: renderAdmin, text: 'Refresh' }),
+      el('button', { class: 'btn small green', type: 'button', onclick: leaveAdmin, text: 'Back to the wishlist' }),
+      el('button', { class: 'btn small green', type: 'button', onclick: () => { setAdminToken(null); leaveAdmin(); }, text: 'Lock' }));
+
+    const summary = el('p', { class: 'admin-summary note' },
+      `${plural(rows.length, 'wish', 'wishes')} from ${plural(people.length, 'person', 'people')}, ${claimed} claimed.`,
+      meName ? ` Claims on your own list (${meName}) are hidden here too.` : '',
+      priceSearch ? '' : ' Price search across shops is off until ANTHROPIC_API_KEY is set on the server.');
+
+    const head = el('tr', null, ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed by', 'Added', 'Latest price found', 'Price search'].map((h) => el('th', { scope: 'col', text: h })));
+    const body = el('tbody');
+    const sorted = rows.slice().sort((a, b) => a.person.localeCompare(b.person) || a.createdAt.localeCompare(b.createdAt));
+    for (const row of sorted) {
+      body.append(adminRow(row, priceSearch));
+      const check = checks.get(row.id);
+      if (check && check.open) body.append(el('tr', { class: 'results' }, el('td', { colspan: '9' }, resultsPanel(row, check))));
+    }
+    const table = rows.length
+      ? el('div', { class: 'panel table-scroll' }, el('table', { class: 'items' }, el('thead', null, head), body))
+      : el('p', { class: 'empty', text: 'No wishes yet. They show up here as the family adds them.' });
+
+    app.replaceChildren(bar, summary, table, peoplePanel(people, rows));
+  }
+
+  function adminRow(row, priceSearch) {
+    const href = row.url ? safeHref(row.url) : null;
+    const check = checks.get(row.id);
+    const running = check && check.status === 'running';
+    const last = row.lastCheck;
+
+    const actions = el('div', { class: 'row-actions' });
+    if (href) actions.append(el('button', { class: 'btn', type: 'button', disabled: running, onclick: () => runCheck(row, 'link'), text: 'Check price' }));
+    actions.append(el('button', { class: `btn${href ? ' green' : ''}`, type: 'button', disabled: running || !priceSearch, onclick: () => runCheck(row, 'compare'), text: href ? 'Compare shops' : 'Find best price' }));
+    actions.append(el('button', { class: 'btn quiet', type: 'button', onclick: () => deleteItem(row), text: 'Delete' }));
+
+    let latest = el('span', { class: 'muted', text: 'Not checked' });
+    if (running) latest = el('span', { class: 'muted', text: check.mode === 'compare' ? 'Searching shops…' : 'Checking the page…' });
+    else if (last || check) {
+      const best = last && last.best;
+      latest = el('div', null,
+        best ? el('div', null, el('strong', { text: best.priceText }), ` at ${best.retailer}`) : el('span', { class: 'muted', text: check && check.status === 'error' ? 'Check failed' : 'No price found' }),
+        last ? el('div', { class: 'muted', text: `Checked ${shortDate(last.at)}` }) : null,
+        el('button', { class: 'link-button', type: 'button', text: check && check.open ? 'Hide results' : 'Show results', onclick: () => {
+          const current = checks.get(row.id) || { status: 'done', result: last.result };
+          current.open = !current.open;
+          checks.set(row.id, current);
+          drawAdmin();
+        } }));
+    }
+
+    const image = row.image ? el('img', { class: 'mini-thumb', src: row.image, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null;
+    if (image) image.addEventListener('error', () => image.remove());
+
+    let claimCell;
+    if (row.claimHidden) claimCell = el('span', { class: 'badge plain', text: 'Hidden: your list' });
+    else if (row.claimedBy) claimCell = el('div', null, el('span', { class: 'badge', text: row.claimedBy }), el('div', { class: 'muted', text: shortDate(row.claimedAt) }));
+    else claimCell = el('span', { class: 'muted', text: 'Not yet' });
+
+    return el('tr', null,
+      el('td', null, el('strong', { text: row.person })),
+      el('td', { class: 'wrap' }, el('div', { class: 'item-cell' }, image, el('div', null, row.title, row.removed ? el('div', null, el('span', { class: 'badge red', text: 'Removed by owner' })) : null))),
+      el('td', null, row.price || el('span', { class: 'muted', text: 'None' })),
+      el('td', null, href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer', text: hostOf(href) }) : el('span', { class: 'muted', text: 'None' })),
+      el('td', { class: 'wrap' }, row.notes || ''),
+      el('td', null, claimCell),
+      el('td', null, shortDate(row.createdAt)),
+      el('td', null, latest),
+      el('td', null, actions));
+  }
+
+  function offerCard(offer, label, best) {
+    const href = safeHref(offer.url);
+    return el('div', { class: `offer${best ? ' best' : ''}` },
+      label ? el('span', { class: `badge${best ? '' : ' plain'}`, text: label }) : null,
+      el('div', { class: 'offer-shop', text: offer.retailer }),
+      el('div', { class: 'offer-price', text: offer.priceText }),
+      el('div', { class: 'offer-title', text: offer.title }),
+      offer.note ? el('div', { class: 'offer-note', text: offer.note }) : null,
+      offer.link === 'unconfirmed' ? el('div', { class: 'offer-note', text: "Link not confirmed by the search. Double-check it." }) : null,
+      href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer', text: `Open at ${hostOf(href)}` }) : null);
+  }
+
+  function resultsPanel(row, check) {
+    if (check.status === 'running') {
+      return el('div', { role: 'status' },
+        el('p', { class: 'results-title', text: check.mode === 'compare' ? `Searching shops for “${row.title}”…` : `Checking the price for “${row.title}”…` }),
+        el('p', { class: 'results-foot', text: check.mode === 'compare' ? 'This usually takes 30 to 90 seconds. You can keep working.' : 'This takes a few seconds.' }));
+    }
+    if (check.status === 'error') return el('p', { class: 'form-error', text: check.error });
+    const result = check.result;
+    if (!result) return el('p', { class: 'muted', text: 'No results yet.' });
+    const tiers = { budget: 'Costs less', similar: 'Similar', splurge: 'Nicer' };
+    const foot = el('p', { class: 'results-foot', text: `Found ${new Date(result.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}. Shops change prices often, so confirm on the site before you buy.` });
+
+    if (result.kind === 'link') {
+      if (!result.found) return el('div', null, el('p', { class: 'results-title', text: 'No price found on that page' }), el('p', { class: 'results-summary', text: result.note || '' }), el('p', { class: 'results-foot', text: 'Try “Compare shops” to search other stores.' }));
+      return el('div', null,
+        el('p', { class: 'results-title', text: result.method === 'page' ? 'Current price on the linked page' : 'Current price, found by web search' }),
+        el('div', { class: 'offers' }, offerCard(result, row.price ? `Listed as ${row.price}` : '', true)),
+        foot);
+    }
+    const parts = [];
+    if (result.summary) parts.push(el('p', { class: 'results-summary', text: result.summary }));
+    parts.push(el('p', { class: 'results-title', text: 'Best prices' }));
+    parts.push(result.offers.length
+      ? el('div', { class: 'offers' }, result.offers.map((o, i) => offerCard(o, i === 0 ? 'Lowest' : '', i === 0)))
+      : el('p', { class: 'muted', text: "The search didn't find this exact item at a known shop." }));
+    if (result.alternatives.length) {
+      parts.push(el('p', { class: 'results-title', text: 'Similar ideas at other prices' }));
+      parts.push(el('div', { class: 'offers' }, result.alternatives.map((o) => offerCard(o, tiers[o.tier] || 'Similar', false))));
+    }
+    parts.push(foot);
+    return el('div', null, parts);
+  }
+
+  async function runCheck(row, mode) {
+    const check = { status: 'running', mode: mode === 'link' && row.url ? 'link' : 'compare', open: true };
+    checks.set(row.id, check);
+    drawAdmin();
+    try {
+      const { jobId } = await api(`/api/admin/items/${row.id}/price-check`, { method: 'POST', admin: true, body: { mode } });
+      const started = Date.now();
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        const job = await api(`/api/admin/jobs/${jobId}`, { admin: true });
+        if (job.status === 'done') { check.status = 'done'; check.result = job.result; break; }
+        if (job.status === 'error') throw new Error(job.error);
+        if (Date.now() - started > 4 * 60 * 1000) throw new Error('The search is taking too long. Try again.');
+      }
+    } catch (err) {
+      check.status = 'error';
+      check.error = err.message;
+      if (err.status === 401) { setAdminToken(null); return renderAdmin(); }
+    }
+    if (isAdminRoute()) renderAdmin();
+  }
+
+  async function deleteItem(row) {
+    if (!window.confirm(`Delete “${row.title}” from ${possessive(row.person)} list for everyone?`)) return;
+    try {
+      await api(`/api/admin/items/${row.id}`, { method: 'DELETE', admin: true });
+      checks.delete(row.id);
+      lastJson = '';
+      renderAdmin();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function peoplePanel(people, rows) {
+    const input = el('input', { id: 'admin-name', type: 'text', maxlength: '40', autocomplete: 'off', placeholder: 'Add a name' });
+    const form = el('form', { class: 'field field-row', novalidate: true }, input, el('button', { class: 'btn small', type: 'submit', text: 'Add' }));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!input.value.trim()) return;
+      try { await api('/api/people', { method: 'POST', body: { name: input.value } }); lastJson = ''; renderAdmin(); } catch (err) { toast(err.message, true); }
+    });
+    const chips = people.slice().sort((a, b) => a.name.localeCompare(b.name)).map((person) => {
+      const count = rows.filter((r) => r.personId === person.id).length;
+      return el('span', { class: 'chip' }, `${person.name} (${count})`,
+        el('button', { type: 'button', 'aria-label': `Remove ${person.name}`, text: '✕', onclick: async () => {
+          if (!window.confirm(`Remove ${person.name}, their ${plural(count, 'wish', 'wishes')}, and any claims they made?`)) return;
+          try {
+            await api(`/api/admin/people/${person.id}`, { method: 'DELETE', admin: true });
+            if (me === person.id) setMe(null);
+            lastJson = '';
+            renderAdmin();
+          } catch (err) { toast(err.message, true); }
+        } }));
+    });
+    return el('section', { class: 'panel people-admin' },
+      el('h3', { text: 'Names on the first screen' }),
+      el('div', { class: 'chips' }, chips.length ? chips : el('span', { class: 'muted', text: 'No names yet.' })),
+      el('div', { class: 'form' }, form));
+  }
+
+  async function downloadCsv() {
+    try {
+      const res = await fetch(`/api/admin/export.csv${me ? `?viewer=${encodeURIComponent(me)}` : ''}`, { headers: { Authorization: `Bearer ${adminToken}` } });
+      if (res.status === 401) { setAdminToken(null); return renderAdmin(); }
+      if (!res.ok) throw new Error("The CSV couldn't be made. Try again.");
+      const blob = await res.blob();
+      const link = el('a', { href: URL.createObjectURL(blob), download: `christmas-wishlist-${new Date().toISOString().slice(0, 10)}.csv` });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  // --------------------------------------------------------------- snow -----
+
+  function startSnow() {
+    const canvas = $('#snow');
+    const ctx = canvas.getContext('2d');
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let width = 0; let height = 0; let flakes = []; let frame = 0; let last = 0;
+
+    const makeFlake = (anywhere) => ({
+      x: Math.random() * width,
+      y: anywhere ? Math.random() * height : -8,
+      r: 1.2 + Math.random() * 2.6,
+      speed: 18 + Math.random() * 34,
+      sway: 8 + Math.random() * 18,
+      phase: Math.random() * Math.PI * 2,
+      alpha: 0.35 + Math.random() * 0.5,
+    });
+
+    function resize() {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      const newWidth = window.innerWidth;
+      const newHeight = window.innerHeight;
+      // iPhone toolbars resize the window while scrolling; only rebuild for real changes.
+      const rebuild = newWidth !== width || Math.abs(newHeight - height) > 160 || !flakes.length;
+      width = newWidth; height = newHeight;
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      if (rebuild) flakes = Array.from({ length: Math.round(Math.min(80, (width * height) / 9000)) }, () => makeFlake(true));
+      if (still) draw(0);
+    }
+
+    function draw(dt) {
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#ffffff';
+      for (const f of flakes) {
+        f.y += f.speed * dt;
+        f.phase += dt * 0.9;
+        if (f.y > height + 8) Object.assign(f, makeFlake(false));
+        ctx.globalAlpha = f.alpha;
+        ctx.beginPath();
+        ctx.arc(f.x + Math.sin(f.phase) * f.sway, f.y, f.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function tick(now) {
+      const dt = Math.min(0.05, (now - last) / 1000 || 0);
+      last = now;
+      draw(dt);
+      frame = requestAnimationFrame(tick);
+    }
+
+    window.addEventListener('resize', resize);
+    resize();
+    if (still) return;
+    document.addEventListener('visibilitychange', () => {
+      cancelAnimationFrame(frame);
+      if (!document.hidden) { last = performance.now(); frame = requestAnimationFrame(tick); }
+    });
+    last = performance.now();
+    frame = requestAnimationFrame(tick);
+  }
+
+  // -------------------------------------------------------------- start -----
+
+  window.addEventListener('hashchange', () => {
+    window.scrollTo(0, 0);
+    if (!isAdminRoute() && !loaded) refresh(true).catch(() => {});
+    render();
+  });
+
+  // Keep claims fresh while the page is open.
+  setInterval(() => { if (!document.hidden && !isAdminRoute()) refresh().catch(() => {}); }, 20000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !isAdminRoute()) refresh().catch(() => {}); });
+
+  startSnow();
+  refresh(true).catch((err) => {
+    if (!isAdminRoute()) app.replaceChildren(el('p', { class: 'empty', text: err.message }), el('p', { class: 'page-foot' }, el('button', { class: 'link-button', type: 'button', onclick: () => location.reload(), text: 'Try again' })));
+  });
+  if (isAdminRoute()) render();
+})();
