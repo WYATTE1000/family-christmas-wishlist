@@ -355,12 +355,14 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   // Sue claims Pop's reel. The organizer sees it, unless the organizer *is* Pop.
   await call(`/api/items/${ids.reel}/claim`, { method: 'POST', as: sess.sue });
   const all = (await call('/api/admin/items', { token: admin })).json;
-  assert.equal(all.rows.find((r) => r.id === ids.reel).claimedBy, 'Aunt Sue');
+  const reelRow = all.rows.find((r) => r.id === ids.reel);
+  assert.equal(reelRow.claimed, true);
+  assert.ok(!JSON.stringify(reelRow).includes('Aunt Sue'), 'the organizer is not told who claimed it');
   assert.ok(all.people.every((p) => 'hasPin' in p) && !JSON.stringify(all).includes('salt'));
   const asPop = await call('/api/admin/items', { token: admin, as: sess.pop });
   const reel = asPop.json.rows.find((r) => r.id === ids.reel);
   assert.equal(reel.claimHidden, true);
-  assert.ok(!('claimedBy' in reel) && !JSON.stringify(reel).includes('Aunt Sue'), 'organizer never sees claims on their own list');
+  assert.ok(!('claimed' in reel) && !JSON.stringify(reel).includes('Aunt Sue'), 'organizer never sees claims on their own list');
 
   // A wish with no link: search shops + alternatives.
   const job = await call(`/api/admin/items/${ids.reel}/price-check`, { method: 'POST', token: admin, body: { mode: 'auto' } });
@@ -391,7 +393,7 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   assert.equal(lines.length, 1 + store.data.items.length);
   assert.ok(csv.text.includes(`"'=HYPERLINK(""http://evil"",""x"")"`), 'formula is defused and quoted');
   assert.ok(csv.text.includes('"has, comma and ""quotes"""'));
-  assert.ok(/Pop,Fishing reel,.*Aunt Sue/.test(csv.text));
+  assert.ok(/Pop,Fishing reel,,,,Yes,\d{4}-/.test(csv.text) && !/Fishing reel,.*Aunt Sue/.test(csv.text), 'CSV says claimed, without a name');
   assert.ok(/\$27\.50,Shop A/.test(csv.text), 'latest price found is exported');
   const csvPop = await call('/api/admin/export.csv', { token: admin, as: sess.pop });
   assert.ok(/Pop,Fishing reel,.*\(hidden: your own list\)/.test(csvPop.text) && !/Fishing reel,.*Aunt Sue/.test(csvPop.text));

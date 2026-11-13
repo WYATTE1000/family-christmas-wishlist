@@ -186,7 +186,7 @@ function itemFor(item, viewerId) {
   };
   if (viewerId && viewerId !== item.personId) {
     // Shoppers learn that a gift is taken, and whether it is theirs, but not who took it.
-    // Only the organizer view shows names.
+    // Nobody is shown the buyer's name, the organizer included.
     out.claim = item.claim ? { mine: item.claim.by === viewerId } : null;
     if (item.removedAt) out.removed = true;
     // Price help goes to whoever is buying the gift, and to nobody else.
@@ -591,7 +591,7 @@ app.get('/api/admin/export.csv', requireAdmin, (req, res) => {
     const best = row.lastCheck && row.lastCheck.best;
     lines.push([
       row.person, row.title + (row.removed ? ' (removed by owner)' : ''), row.price, row.url, row.notes,
-      row.claimHidden ? '(hidden: your own list)' : row.claimed ? 'yes' : '',
+      row.claimHidden ? '(hidden: your own list)' : row.claimed ? 'Yes' : '',
       row.claimHidden ? '' : date(row.claimedAt),
       date(row.createdAt), row.source,
       best ? best.priceText : '', best ? best.retailer : '', best ? best.url : '',

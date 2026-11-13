@@ -150,23 +150,46 @@
   }
   const initial = (name) => (Array.from(name.trim())[0] || '?').toUpperCase();
 
+  /*
+   * The first screen is a Christmas tree. Each name is an ornament hanging on it:
+   * one on the top tier, two on the next, then three per tier, so the tree grows
+   * taller as the family adds names. "Add my name" is the present underneath.
+   */
   function renderPicker() {
     document.body.dataset.screen = 'pick';
     tabs.hidden = true;
-    const tiles = state.people.map((person, index) => el('li', null,
-      el('button', { class: 'ornament-tile', type: 'button', onclick: () => openPin(person) },
-        ornament(index, initial(person.name)),
-        el('span', { class: 'ornament-name', text: person.name }))));
-    tiles.push(el('li', null,
-      el('button', { class: 'ornament-tile', type: 'button', onclick: openAddName },
-        el('span', { class: 'ornament add', 'aria-hidden': 'true', text: '+' }),
-        el('span', { class: 'ornament-name', text: 'Add my name' }))));
+
+    const tiers = [];
+    let at = 0;
+    for (let row = 0; at < state.people.length || row === 0; row += 1) {
+      const room = Math.min(3, row + 1);
+      const tier = el('div', { class: `tier tier-${Math.min(row, 3)}` });
+      tier.style.zIndex = String(60 - row); // upper tiers sit on top of the ones below
+      for (const [offset, person] of state.people.slice(at, at + room).entries()) {
+        tier.append(el('button', { class: 'ornament-tile', type: 'button', onclick: () => openPin(person) },
+          ornament(at + offset, initial(person.name)),
+          el('span', { class: 'ornament-name', text: person.name })));
+      }
+      tiers.push(tier);
+      at += room;
+    }
+
+    const tree = el('div', { class: 'tree' },
+      el('div', { class: 'tree-star', 'aria-hidden': 'true' }),
+      el('div', { class: 'tree-tip', 'aria-hidden': 'true' }),
+      tiers,
+      el('div', { class: 'tree-trunk', 'aria-hidden': 'true' }));
+
+    const present = el('button', { class: 'present-tile', type: 'button', onclick: openAddName },
+      el('span', { class: 'present', 'aria-hidden': 'true' }, el('span', { class: 'present-bow' })),
+      el('span', { class: 'present-name', text: 'Add my name' }));
+
     app.replaceChildren(
       el('section', { class: 'picker' },
         el('h2', { class: 'picker-title', text: "Who's making a list?" }),
         el('p', { class: 'picker-help', text: state.people.length ? "Tap your name and enter your PIN. If your name's not here, add it." : 'Be the first. Add your name to start.' }),
-        el('ul', { class: 'ornaments' }, tiles)),
-      footer());
+        tree),
+      el('div', { class: 'ground' }, present, footer()));
   }
 
   /** A device that just proved who it is: remember it and open the lists. */
@@ -831,7 +854,7 @@
 
     let claimCell;
     if (row.claimHidden) claimCell = el('span', { class: 'badge plain', text: 'Hidden: your list' });
-    else if (row.claimed) claimCell = el('div', null, el('span', { class: 'badge', text: row.claimed }), el('div', { class: 'muted', text: shortDate(row.claimedAt) }));
+    else if (row.claimed) claimCell = el('div', null, el('span', { class: 'badge', text: 'Claimed' }), el('div', { class: 'muted', text: shortDate(row.claimedAt) }));
     else claimCell = el('span', { class: 'muted', text: 'Not yet' });
 
     return el('tr', null,
@@ -987,15 +1010,42 @@
     const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let width = 0; let height = 0; let flakes = []; let frame = 0; let last = 0;
 
-    const makeFlake = (anywhere) => ({
-      x: Math.random() * width,
-      y: anywhere ? Math.random() * height : -8,
-      r: 1.2 + Math.random() * 2.6,
-      speed: 18 + Math.random() * 34,
-      sway: 8 + Math.random() * 18,
-      phase: Math.random() * Math.PI * 2,
-      alpha: 0.35 + Math.random() * 0.5,
-    });
+    // Close-up flakes are real six-armed snowflakes that turn as they fall;
+    // the small dots are the same snow further away.
+    const makeFlake = (anywhere) => {
+      const near = Math.random() < 0.4;
+      return {
+        near,
+        x: Math.random() * width,
+        y: anywhere ? Math.random() * height : -20,
+        r: near ? 5 + Math.random() * 8 : 1 + Math.random() * 1.8,
+        speed: near ? 22 + Math.random() * 28 : 14 + Math.random() * 22,
+        sway: 8 + Math.random() * 18,
+        phase: Math.random() * Math.PI * 2,
+        angle: Math.random() * Math.PI,
+        spin: (Math.random() - 0.5) * 0.9,
+        alpha: near ? 0.55 + Math.random() * 0.4 : 0.35 + Math.random() * 0.45,
+      };
+    };
+
+    function drawSnowflake(f, x) {
+      ctx.save();
+      ctx.translate(x, f.y);
+      ctx.rotate(f.angle);
+      ctx.lineWidth = Math.max(1, f.r * 0.15);
+      ctx.beginPath();
+      for (let arm = 0; arm < 6; arm += 1) {
+        ctx.rotate(Math.PI / 3);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -f.r);
+        ctx.moveTo(0, -f.r * 0.5);
+        ctx.lineTo(f.r * 0.3, -f.r * 0.78);
+        ctx.moveTo(0, -f.r * 0.5);
+        ctx.lineTo(-f.r * 0.3, -f.r * 0.78);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
 
     function resize() {
       const ratio = Math.min(window.devicePixelRatio || 1, 2);
@@ -1007,21 +1057,29 @@
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      if (rebuild) flakes = Array.from({ length: Math.round(Math.min(80, (width * height) / 9000)) }, () => makeFlake(true));
+      if (rebuild) flakes = Array.from({ length: Math.round(Math.min(70, (width * height) / 10000)) }, () => makeFlake(true));
       if (still) draw(0);
     }
 
     function draw(dt) {
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineCap = 'round';
       for (const f of flakes) {
         f.y += f.speed * dt;
         f.phase += dt * 0.9;
-        if (f.y > height + 8) Object.assign(f, makeFlake(false));
+        f.angle += f.spin * dt;
+        if (f.y > height + 20) Object.assign(f, makeFlake(false));
+        const x = f.x + Math.sin(f.phase) * f.sway;
         ctx.globalAlpha = f.alpha;
-        ctx.beginPath();
-        ctx.arc(f.x + Math.sin(f.phase) * f.sway, f.y, f.r, 0, Math.PI * 2);
-        ctx.fill();
+        if (f.near) {
+          drawSnowflake(f, x);
+        } else {
+          ctx.beginPath();
+          ctx.arc(x, f.y, f.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
       ctx.globalAlpha = 1;
     }

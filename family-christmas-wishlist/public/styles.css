@@ -24,6 +24,9 @@
   --ink: #2e1a12;
   --ink-soft: #6b5145;
   --snow: #ffffff;
+  --night: #0a1b3d;
+  --frost: #8fd3f4;
+  --bark: #6b4226;
 
   --display: "Grandstander", "Trebuchet MS", "Comic Sans MS", system-ui, sans-serif;
   --body: "Nunito", "Avenir Next", "Segoe UI", system-ui, sans-serif;
@@ -206,15 +209,6 @@ body[data-screen="admin"] #app { max-width: 1240px; }
 }
 .picker-help { margin-top: 6px; font-size: 1.15rem; color: rgba(255, 255, 255, 0.9); }
 
-.ornaments {
-  list-style: none;
-  margin: 22px 0 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 10px;
-}
-@media (min-width: 520px) { .ornaments { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
 .ornament-tile {
   width: 100%;
@@ -229,8 +223,6 @@ body[data-screen="admin"] #app { max-width: 1240px; }
   gap: 12px;
   color: var(--snow);
 }
-/* Ornaments hang at two heights, like a real branch. */
-.ornaments li:nth-child(even) .ornament-tile { padding-top: 52px; }
 .ornament-tile:active .ornament { transform: rotate(-7deg) scale(0.96); }
 
 .ornament-name {
@@ -285,7 +277,7 @@ body[data-screen="admin"] #app { max-width: 1240px; }
   background: linear-gradient(rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.55));
 }
 .ornament.b1 { --bauble: var(--gold); --letter: var(--ink); }
-.ornament.b2 { --bauble: var(--fir-bright); }
+.ornament.b2 { --bauble: var(--frost); --letter: var(--ink); } /* blue, so it shows up on the tree */
 .ornament.b3 { --bauble: var(--eggnog); --letter: var(--cranberry); }
 .ornament.add {
   background: transparent;
@@ -690,4 +682,185 @@ table.items tr.results td { background: #fffdf6; padding: 14px 12px 18px; }
 @media (prefers-reduced-motion: reduce) {
   .cane-progress { animation: none; }
   .btn, .way, .ornament, .toast { transition: none; }
+}
+
+/* ============================================================================
+ * Winter night
+ * The sky is painted on the snow canvas, which is fixed behind everything, so
+ * the lists scroll over a still sky. The first screen adds the tree and the
+ * snowy ground; inside the lists it is just sky and snowfall.
+ * ========================================================================== */
+
+html { background: var(--night); }
+body { background: var(--night); overflow-x: clip; }
+
+#snow {
+  background:
+    radial-gradient(120% 55% at 50% 0%, rgba(120, 170, 255, 0.3), rgba(120, 170, 255, 0) 70%),
+    linear-gradient(180deg, #0a1b3d 0%, #123a63 44%, #0b3331 100%);
+}
+
+/* The string of lights glows and twinkles. */
+.garland { filter: drop-shadow(0 0 7px rgba(255, 224, 150, 0.55)); }
+.bulb { animation: twinkle 2.6s ease-in-out infinite; }
+.bulb:nth-of-type(2n) { animation-delay: 1.3s; }
+.bulb:nth-of-type(3n) { animation-delay: 0.6s; }
+@keyframes twinkle { 0%, 100% { opacity: 1; } 50% { opacity: 0.62; } }
+@keyframes star-glow { 0%, 100% { filter: drop-shadow(0 0 10px rgba(255, 221, 120, 0.85)); } 50% { filter: drop-shadow(0 0 20px rgba(255, 236, 170, 1)); } }
+
+/* ---- first screen: the page fills the window so the snow reaches the bottom */
+
+body[data-screen="pick"] { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+body[data-screen="pick"] #app { flex: 1 0 auto; width: 100%; display: flex; flex-direction: column; padding-bottom: 0; }
+.picker { flex: 0 0 auto; }
+
+/* ---- the tree --------------------------------------------------------------- */
+
+.tree {
+  position: relative;
+  z-index: 1;
+  max-width: 420px;
+  margin: 26px auto 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.tree-star { position: relative; z-index: 70; width: 62px; height: 62px; margin-bottom: -22px; filter: drop-shadow(0 0 10px rgba(255, 221, 120, 0.85)); animation: star-glow 3.2s ease-in-out infinite; }
+.tree-star::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--gold);
+  -webkit-clip-path: polygon(50% 0, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%);
+  clip-path: polygon(50% 0, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%);
+}
+
+.tree-tip {
+  position: relative;
+  z-index: 65;
+  width: 124px;
+  height: 74px;
+  margin-bottom: -20px;
+  background: linear-gradient(180deg, #37a071, #2a8660);
+  -webkit-clip-path: polygon(50% 0, 100% 84%, 86% 100%, 72% 86%, 58% 100%, 44% 86%, 30% 100%, 16% 86%, 0 84%);
+  clip-path: polygon(50% 0, 100% 84%, 86% 100%, 72% 86%, 58% 100%, 44% 86%, 30% 100%, 16% 86%, 0 84%);
+}
+
+/* Each tier is a row of ornaments on a layer of branches. Upper tiers overlap
+   the ones below, and each has a fringed lower edge. */
+.tier {
+  --top: 6%;
+  position: relative;
+  width: 100%;
+  min-height: 150px;
+  margin-top: -26px;
+  padding: 34px 3% 40px;
+  display: flex;
+  justify-content: space-evenly;
+  align-items: flex-start;
+}
+.tier-0 { width: 62%; --top: 26%; margin-top: 0; }
+.tier-1 { width: 82%; --top: 13%; }
+.tier-2 { --top: 9%; }
+
+.tier::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(circle at 24% 93%, #ffe08a 0 3px, rgba(255, 224, 138, 0) 4.5px),
+    radial-gradient(circle at 52% 93%, #ffffff 0 3px, rgba(255, 255, 255, 0) 4.5px),
+    radial-gradient(circle at 80% 93%, #ff9a9a 0 3px, rgba(255, 154, 154, 0) 4.5px),
+    linear-gradient(180deg, #1b5f46 0%, #2f9368 26%, #237553 100%);
+  -webkit-clip-path: polygon(var(--top) 0, calc(100% - var(--top)) 0, 100% 86%, 94% 100%, 87% 88%, 80% 100%, 73% 88%, 66% 100%, 59% 88%, 52% 100%, 45% 88%, 38% 100%, 31% 88%, 24% 100%, 17% 88%, 10% 100%, 4% 88%, 0 86%);
+  clip-path: polygon(var(--top) 0, calc(100% - var(--top)) 0, 100% 86%, 94% 100%, 87% 88%, 80% 100%, 73% 88%, 66% 100%, 59% 88%, 52% 100%, 45% 88%, 38% 100%, 31% 88%, 24% 100%, 17% 88%, 10% 100%, 4% 88%, 0 86%);
+}
+.tier:nth-of-type(even)::before {
+  background:
+    radial-gradient(circle at 10% 93%, #ff9a9a 0 3px, rgba(255, 154, 154, 0) 4.5px),
+    radial-gradient(circle at 38% 93%, #ffe08a 0 3px, rgba(255, 224, 138, 0) 4.5px),
+    radial-gradient(circle at 66% 93%, #ffffff 0 3px, rgba(255, 255, 255, 0) 4.5px),
+    radial-gradient(circle at 94% 93%, #ffe08a 0 3px, rgba(255, 224, 138, 0) 4.5px),
+    linear-gradient(180deg, #1b5f46 0%, #2f9368 26%, #237553 100%);
+}
+
+.tree .ornament-tile {
+  flex: 0 1 112px;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 2px 0;
+  gap: 8px;
+  border-radius: 16px;
+}
+/* Ornaments hang at two heights, like on a real branch. */
+.tree .tier .ornament-tile:nth-child(even) { padding-top: 24px; }
+.tree .ornament { width: 84px; height: 84px; font-size: 2.3rem; }
+.tree .ornament::after { height: 18px; }
+.tree .ornament-name { font-size: 1.15rem; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); }
+
+.tree-trunk { position: relative; z-index: 0; width: 48px; height: 46px; margin-top: -12px; background: linear-gradient(90deg, #5a371f, var(--bark) 45%, #7d5030); border-radius: 0 0 4px 4px; }
+
+/* ---- snowy ground, with the "Add my name" present on it ----------------------- */
+
+.ground {
+  position: relative;
+  z-index: 0;
+  flex: 1 0 auto;
+  margin: -16px calc(50% - 50vw) 0;
+  padding: 44px 16px calc(26px + env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+  text-align: center;
+  color: var(--ink);
+}
+.ground::before, .ground::after { content: ""; position: absolute; bottom: 0; z-index: -1; }
+.ground::after { left: -45%; right: 20%; top: 4px; background: #dbe9f6; border-radius: 50% 50% 0 0 / 90px 90px 0 0; z-index: -2; }
+.ground::before { left: -12%; right: -12%; top: 14px; background: var(--snow); border-radius: 50% 50% 0 0 / 70px 70px 0 0; }
+
+.present-tile {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 170px;
+  padding: 26px 16px 8px;
+  border: 0;
+  border-radius: 18px;
+  background: transparent;
+  color: var(--ink);
+}
+.present {
+  position: relative;
+  width: 88px;
+  height: 64px;
+  border-radius: 0 0 8px 8px;
+  background: linear-gradient(90deg, var(--cranberry) 0 calc(50% - 9px), var(--gold) calc(50% - 9px) calc(50% + 9px), var(--cranberry) calc(50% + 9px));
+  box-shadow: inset 0 -6px 0 rgba(0, 0, 0, 0.14);
+  transition: transform 0.15s ease;
+}
+.present::before { /* lid */
+  content: "";
+  position: absolute;
+  left: -7px;
+  right: -7px;
+  top: -16px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--cranberry-deep) 0 calc(50% - 9px), var(--gold) calc(50% - 9px) calc(50% + 9px), var(--cranberry-deep) calc(50% + 9px));
+}
+.present-bow { position: absolute; left: 50%; top: -34px; width: 52px; height: 22px; margin-left: -26px; }
+.present-bow::before, .present-bow::after { content: ""; position: absolute; top: 0; width: 24px; height: 22px; border: 6px solid var(--gold); border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; }
+.present-bow::before { left: 0; transform: rotate(-18deg); }
+.present-bow::after { right: 0; transform: rotate(18deg); }
+.present-tile:active .present { transform: scale(0.95) rotate(-3deg); }
+.present-name { font-weight: 700; font-size: 1.25rem; line-height: 1.15; }
+
+.ground .page-foot { margin-top: 22px; color: var(--ink-soft); }
+.ground .page-foot .link-button { color: var(--ink-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  .bulb, .tree-star { animation: none; }
+  .present { transition: none; }
 }
