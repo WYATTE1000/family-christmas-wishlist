@@ -45,6 +45,7 @@
     const headers = {};
     if (body) headers['Content-Type'] = 'application/json';
     if (admin) headers.Authorization = `Bearer ${adminToken}`;
+    if (sessionToken) headers['X-Wishlist-Session'] = sessionToken;
     let res;
     try {
       res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
@@ -56,6 +57,9 @@
     if (!res.ok) {
       const err = new Error((data && data.error) || 'Something went wrong. Try again.');
       err.status = res.status;
+      err.code = data && data.code;
+      // The server no longer knows this device (PIN reset, or the name was removed).
+      if (err.code === 'signin' && sessionToken) { setSession(null); lastJson = ''; setTimeout(() => refresh(true).catch(() => render()), 0); }
       throw err;
     }
     return data;
@@ -92,24 +96,37 @@
 
   let state = { people: [], items: [], features: {} };
   let lastJson = '';
-  let me = storage.get('wishlist.me');
+  // Who is signed in comes from the server, looked up from this device's session token.
+  let sessionToken = storage.get('wishlist.session');
+  let me = null;
   let view = 'mine';
   let loaded = false;
 
   async function refresh(force = false) {
-    const data = await api(`/api/state${me ? `?viewer=${encodeURIComponent(me)}` : ''}`);
+    const data = await api('/api/state');
     const json = JSON.stringify(data);
     if (!force && json === lastJson) return;
     lastJson = json;
     state = data;
     loaded = true;
-    if (me && !state.people.some((p) => p.id === me)) setMe(null);
+    me = state.me ? state.me.id : null;
+    if (!me && sessionToken) setSession(null);
     if (!isAdminRoute()) render();
   }
 
-  function setMe(id) {
-    me = id;
-    storage.set('wishlist.me', id);
+  function setSession(token) {
+    sessionToken = token || null;
+    storage.set('wishlist.session', sessionToken);
+    storage.set('wishlist.me', null); // left over from before PINs
+    if (!sessionToken) me = null;
+  }
+
+  async function signOut() {
+    try { await api('/api/logout', { method: 'POST' }); } catch { /* signing out locally is enough */ }
+    setSession(null);
+    lastJson = '';
+    window.scrollTo(0, 0);
+    refresh(true).catch(() => render());
   }
 
   const isAdminRoute = () => location.hash === '#admin';
@@ -137,7 +154,7 @@
     document.body.dataset.screen = 'pick';
     tabs.hidden = true;
     const tiles = state.people.map((person, index) => el('li', null,
-      el('button', { class: 'ornament-tile', type: 'button', onclick: () => choose(person.id) },
+      el('button', { class: 'ornament-tile', type: 'button', onclick: () => openPin(person) },
         ornament(index, initial(person.name)),
         el('span', { class: 'ornament-name', text: person.name }))));
     tiles.push(el('li', null,
@@ -147,24 +164,75 @@
     app.replaceChildren(
       el('section', { class: 'picker' },
         el('h2', { class: 'picker-title', text: "Who's making a list?" }),
-        el('p', { class: 'picker-help', text: state.people.length ? "Tap your name. If it's not here, add it." : 'Be the first. Add your name to start.' }),
+        el('p', { class: 'picker-help', text: state.people.length ? "Tap your name and enter your PIN. If your name's not here, add it." : 'Be the first. Add your name to start.' }),
         el('ul', { class: 'ornaments' }, tiles)),
       footer());
   }
 
-  async function choose(id) {
-    setMe(id);
+  /** A device that just proved who it is: remember it and open the lists. */
+  async function enter(token) {
+    setSession(token);
     view = 'mine';
+    lastJson = '';
     window.scrollTo(0, 0);
     try { await refresh(true); } catch (err) { toast(err.message, true); render(); }
   }
 
+  function pinField(id, visible) {
+    const input = el('input', { id, class: 'pin-input', type: visible ? 'text' : 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: '4', autocomplete: 'off', enterkeyhint: 'go' });
+    input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, '').slice(0, 4); });
+    return input;
+  }
+
+  /**
+   * Tapping a name. First visit (or after the organizer reset it): choose a PIN,
+   * shown as you type so you know what you picked. After that: enter it.
+   */
+  function openPin(person, creating = !person.hasPin, note = '') {
+    const input = pinField('pin', creating);
+    const error = el('p', { class: 'form-error', role: 'alert', text: note });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: creating ? 'Save my PIN' : 'Open my list' });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'pin', text: creating ? 'Choose a PIN (4 numbers)' : 'Your PIN (4 numbers)' }), input),
+      error,
+      el('div', { class: 'form-buttons' }, submit,
+        el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: creating ? 'Cancel' : "I'm not " + person.name })),
+      creating ? null : el('p', { class: 'sheet-hint', text: 'Forgot it? Ask the organizer to reset it.' }));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const pin = input.value;
+      if (!/^\d{4}$/.test(pin)) { error.textContent = 'A PIN is 4 numbers.'; input.focus(); return; }
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const { token } = await api('/api/login', { method: 'POST', body: { personId: person.id, pin, create: creating } });
+        closeSheet();
+        await enter(token);
+        toast(creating ? `PIN saved. Welcome, ${person.name}` : `Welcome back, ${person.name}`);
+      } catch (err) {
+        // The page's idea of this name was out of date: switch to the right form.
+        if (err.code === 'choose-pin') { openPin(person, true, err.message); return; }
+        if (err.code === 'has-pin') { openPin(person, false, err.message); refresh(true).catch(() => {}); return; }
+        error.textContent = err.message;
+        submit.disabled = false;
+        input.value = '';
+        input.focus();
+      }
+    });
+    openSheet(`Hi, ${person.name}`, form, creating
+      ? "Pick a PIN only you know. It keeps your list and your gift plans private, and you'll need it on any other phone or computer."
+      : 'Enter your PIN to open your list.');
+    input.focus();
+  }
+
   function openAddName() {
-    const input = el('input', { id: 'new-name', type: 'text', maxlength: '40', autocomplete: 'off', autocapitalize: 'words', enterkeyhint: 'done', placeholder: 'Grandma Linda' });
+    const input = el('input', { id: 'new-name', type: 'text', maxlength: '40', autocomplete: 'off', autocapitalize: 'words', enterkeyhint: 'next', placeholder: 'Grandma Linda' });
+    const pin = pinField('new-pin', true);
     const error = el('p', { class: 'form-error', role: 'alert' });
     const submit = el('button', { class: 'btn block', type: 'submit', text: 'Add my name' });
     const form = el('form', { class: 'form', novalidate: true },
       el('div', { class: 'field' }, el('label', { for: 'new-name', text: 'Your name, the way the family says it' }), input),
+      el('div', { class: 'field' }, el('label', { for: 'new-pin', text: 'Choose a PIN (4 numbers)' }), pin),
       error,
       el('div', { class: 'form-buttons' }, submit,
         el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Cancel' })));
@@ -172,18 +240,20 @@
       event.preventDefault();
       const name = input.value.trim();
       if (!name) { error.textContent = 'Type a name first.'; input.focus(); return; }
+      if (!/^\d{4}$/.test(pin.value)) { error.textContent = 'Choose a PIN of 4 numbers.'; pin.focus(); return; }
       submit.disabled = true;
+      error.textContent = '';
       try {
-        const { person, existed } = await api('/api/people', { method: 'POST', body: { name } });
+        const { person, token } = await api('/api/people', { method: 'POST', body: { name, pin: pin.value } });
         closeSheet();
-        await choose(person.id);
-        toast(existed ? `Welcome back, ${person.name}` : `Welcome, ${person.name}`);
+        await enter(token);
+        toast(`Welcome, ${person.name}`);
       } catch (err) {
         error.textContent = err.message;
         submit.disabled = false;
       }
     });
-    openSheet('Add your name', form);
+    openSheet('Add your name', form, "Your PIN keeps your list and your gift plans private. You'll need it on any other phone or computer.");
     input.focus();
   }
 
@@ -196,12 +266,17 @@
     tabs.hidden = false;
     for (const tab of tabs.querySelectorAll('.tab')) {
       if (tab.dataset.view === view) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+      if (tab.dataset.view === 'buying') {
+        const count = state.items.filter((item) => item.claim && item.claim.mine).length;
+        tab.textContent = count ? `I'm buying (${count})` : "I'm buying";
+      }
     }
     const who = el('div', { class: 'who' },
       ornament(index, initial(person.name), 'mini'),
       el('div', { class: 'who-text' }, el('p', { class: 'who-name', text: `Hi, ${person.name}` })),
-      el('button', { class: 'link-button', type: 'button', onclick: () => { setMe(null); lastJson = ''; refresh(true).catch(() => render()); window.scrollTo(0, 0); }, text: `Not ${person.name}?` }));
-    app.replaceChildren(who, view === 'mine' ? mineView(person) : everyoneView(person), footer());
+      el('button', { class: 'link-button', type: 'button', onclick: signOut, text: 'Sign out' }));
+    const views = { mine: mineView, everyone: everyoneView, buying: buyingView };
+    app.replaceChildren(who, (views[view] || mineView)(person), footer());
   }
 
   tabs.addEventListener('click', (event) => {
@@ -241,7 +316,7 @@
     sections.push(personSection(person, true));
     return el('div', null,
       el('h2', { class: 'section-title', text: "Everyone's lists" }),
-      el('p', { class: 'how-claims', text: "Buying something? Tap “Claim this gift” so nobody doubles up. The person it's for never sees claims on their own list." }),
+      el('p', { class: 'how-claims', text: "Buying something? Tap “Claim this gift” so nobody doubles up. Others only see that it's claimed, not by whom, and the person it's for sees nothing." }),
       others.length ? null : el('p', { class: 'empty', text: 'Nobody else has joined yet. Send them the link.' }),
       sections);
   }
@@ -289,8 +364,10 @@
         card.classList.add('claimed');
         card.append(item.claim.mine
           ? el('div', { class: 'claim-band mine' }, el('span', { text: "You're buying this" }),
-            el('button', { class: 'link-button', type: 'button', onclick: (e) => claim(item, false, e.currentTarget), text: 'Undo' }))
-          : el('div', { class: 'claim-band' }, el('span', { text: `Claimed by ${item.claim.by}` })));
+            el('span', { class: 'band-actions' },
+              el('button', { class: 'link-button', type: 'button', onclick: () => showView('buying'), text: 'Find prices' }),
+              el('button', { class: 'link-button', type: 'button', onclick: (e) => claim(item, false, e.currentTarget), text: 'Undo' })))
+          : el('div', { class: 'claim-band' }, el('span', { text: 'Already claimed' })));
       } else if (!item.removed) {
         card.append(el('div', { class: 'wish-actions' },
           el('button', { class: 'btn green block', type: 'button', onclick: (e) => claim(item, true, e.currentTarget), text: 'Claim this gift' })));
@@ -299,14 +376,114 @@
     return card;
   }
 
+  function showView(name) {
+    view = name;
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  // ------------------------------------------------- gifts I'm buying -----
+
+  /*
+   * The buyer's version of the organizer's price search: the same buttons and the
+   * same side-by-side results, but only for gifts this person has claimed. The
+   * server only sends `claim.mine` and `priceCheck` to the buyer, so the person a
+   * gift is for never receives any of this.
+   */
+  const bestOf = (result) => (!result ? null : result.kind === 'link' ? (result.found ? result : null) : (result.offers || [])[0] || null);
+
+  function buyingView() {
+    const mine = state.items.filter((item) => item.claim && item.claim.mine);
+    const title = el('h2', { class: 'section-title' }, "Gifts I'm buying", mine.length ? el('span', { class: 'count', text: plural(mine.length, 'gift') }) : null);
+    if (!mine.length) {
+      return el('div', null, title,
+        el('p', { class: 'empty', text: "Nothing here yet. When you claim a gift, it shows up here with buttons to find the best price." }),
+        el('p', { class: 'buy-empty-action' }, el('button', { class: 'btn green block', type: 'button', onclick: () => showView('everyone'), text: "See everyone's lists" })));
+    }
+    const people = state.people.filter((p) => mine.some((item) => item.personId === p.id)).sort((a, b) => a.name.localeCompare(b.name));
+    return el('div', null, title,
+      el('p', { class: 'how-claims', text: "These are the gifts you've claimed. Tap a button to look up current prices. The people they're for can't see any of this." }),
+      state.features && state.features.priceSearch ? null : el('p', { class: 'note buy-note', text: "Searching across shops isn't set up yet, so only “Check price” on linked gifts works for now." }),
+      people.map((p) => el('section', { class: 'person' },
+        el('h3', { class: 'gift-tag' }, el('span', { class: 'gift-tag-name', text: `For ${p.name}` })),
+        el('ul', { class: 'wishes' }, mine.filter((item) => item.personId === p.id).map((item) => buyCard(item, p))))));
+  }
+
+  function buyCard(item, owner) {
+    const href = item.url ? safeHref(item.url) : null;
+    const saved = item.priceCheck || null;
+    const live = checks.get(item.id) || null;
+    const check = live || (saved ? { status: 'done', result: saved.result, open: false } : null);
+    const running = Boolean(check && check.status === 'running');
+    const canSearch = Boolean(state.features && state.features.priceSearch);
+
+    const text = el('div', { class: 'wish-text' },
+      el('h4', { class: 'wish-title', text: item.title }),
+      item.price ? el('p', { class: 'wish-price', text: item.price }) : null,
+      item.notes ? el('p', { class: 'wish-notes', text: item.notes }) : null,
+      href ? el('a', { class: 'shop-link', href, target: '_blank', rel: 'noopener noreferrer', text: `See it on ${hostOf(href)}` }) : null);
+    const card = el('li', { class: 'wish buying' }, el('div', { class: 'wish-main' }, thumbFor(item), text));
+    if (item.removed) card.append(el('p', { class: 'removed-note', text: `${owner.name} took this off their list.` }));
+
+    const actions = el('div', { class: 'wish-actions' });
+    if (href) actions.append(el('button', { class: 'btn small', type: 'button', disabled: running, onclick: () => buyerCheck(item, 'link'), text: 'Check price' }));
+    actions.append(el('button', { class: `btn small${href ? ' green' : ''}`, type: 'button', disabled: running || !canSearch, onclick: () => buyerCheck(item, 'compare'), text: href ? 'Compare shops' : 'Find best price' }));
+    card.append(actions);
+
+    if (check) {
+      const toggle = (open) => { checks.set(item.id, { ...check, open }); render(); };
+      if (check.status !== 'done' || check.open) {
+        card.append(el('div', { class: 'wish-results' }, resultsPanel(item, check),
+          check.status === 'done' ? el('button', { class: 'link-button', type: 'button', onclick: () => toggle(false), text: 'Hide prices' }) : null));
+      } else {
+        const best = bestOf(check.result);
+        card.append(el('div', { class: 'best-line' },
+          best ? el('span', null, el('strong', { text: best.priceText }), ` at ${best.retailer}`) : el('span', { text: 'No price found last time' }),
+          el('button', { class: 'link-button', type: 'button', onclick: () => toggle(true), text: 'Show prices' })));
+      }
+    }
+    card.append(el('div', { class: 'buy-foot' },
+      el('button', { class: 'link-button', type: 'button', onclick: (e) => claim(item, false, e.currentTarget), text: "I'm not buying this after all" })));
+    return card;
+  }
+
+  async function buyerCheck(item, mode) {
+    const check = { status: 'running', mode: mode === 'link' && item.url ? 'link' : 'compare', open: true };
+    checks.set(item.id, check);
+    render();
+    try {
+      const started = await api(`/api/items/${item.id}/price-check`, { method: 'POST', body: { mode } });
+      if (started.result) {
+        check.result = started.result; // looked up recently: the saved answer comes straight back
+      } else {
+        const begun = Date.now();
+        for (;;) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          const job = await api(`/api/jobs/${started.jobId}`);
+          if (job.status === 'done') { check.result = job.result; break; }
+          if (job.status === 'error') throw new Error(job.error);
+          if (Date.now() - begun > 4 * 60 * 1000) throw new Error('The search is taking too long. Try again.');
+        }
+      }
+      check.status = 'done';
+    } catch (err) {
+      check.status = 'error';
+      check.error = err.message;
+    }
+    if (isAdminRoute()) return;
+    render();
+    refresh(true).catch(() => {});
+  }
+
   async function claim(item, on, button) {
     button.disabled = true;
     try {
-      await api(`/api/items/${item.id}/claim`, { method: on ? 'POST' : 'DELETE', body: { viewer: me } });
-      toast(on ? 'Claimed. It stays a surprise.' : 'Claim undone');
+      await api(`/api/items/${item.id}/claim`, { method: on ? 'POST' : 'DELETE' });
+      toast(on ? 'Claimed. Find prices under “I’m buying”.' : 'Claim undone');
     } catch (err) {
       toast(err.message, true);
     }
+    if (!on) checks.delete(item.id);
     refresh(true).catch(() => {});
   }
 
@@ -487,7 +664,7 @@
         if (!armed) { armed = true; removeButton.textContent = 'Tap again to remove'; return; }
         removeButton.disabled = true;
         try {
-          await api(`/api/items/${existing.id}`, { method: 'DELETE', body: { viewer: me } });
+          await api(`/api/items/${existing.id}`, { method: 'DELETE' });
           closeSheet();
           toast('Removed from your list');
           refresh(true).catch(() => {});
@@ -513,9 +690,9 @@
       error.textContent = '';
       try {
         if (editing) {
-          await api(`/api/items/${existing.id}`, { method: 'PATCH', body: { viewer: me, ...fields } });
+          await api(`/api/items/${existing.id}`, { method: 'PATCH', body: fields });
         } else {
-          await api('/api/items', { method: 'POST', body: { personId: me, source, ...fields, image: draft.image || undefined, imageUrl: draft.imageUrl || undefined } });
+          await api('/api/items', { method: 'POST', body: { source, ...fields, image: draft.image || undefined, imageUrl: draft.imageUrl || undefined } });
         }
         closeSheet();
         toast(editing ? 'Changes saved' : 'Saved to your list');
@@ -580,7 +757,7 @@
     tabs.hidden = true;
     if (!adminToken) return renderAdminLogin();
     try {
-      adminData = await api(`/api/admin/items${me ? `?viewer=${encodeURIComponent(me)}` : ''}`, { admin: true });
+      adminData = await api('/api/admin/items', { admin: true });
     } catch (err) {
       if (err.status === 401) { setAdminToken(null); return renderAdminLogin(); }
       if (!adminData) { app.replaceChildren(el('p', { class: 'empty', text: err.message })); return; }
@@ -752,30 +929,45 @@
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (!input.value.trim()) return;
-      try { await api('/api/people', { method: 'POST', body: { name: input.value } }); lastJson = ''; renderAdmin(); } catch (err) { toast(err.message, true); }
+      try { await api('/api/admin/people', { method: 'POST', admin: true, body: { name: input.value } }); lastJson = ''; renderAdmin(); } catch (err) { toast(err.message, true); }
     });
-    const chips = people.slice().sort((a, b) => a.name.localeCompare(b.name)).map((person) => {
+
+    const list = people.slice().sort((a, b) => a.name.localeCompare(b.name)).map((person) => {
       const count = rows.filter((r) => r.personId === person.id).length;
-      return el('span', { class: 'chip' }, `${person.name} (${count})`,
-        el('button', { type: 'button', 'aria-label': `Remove ${person.name}`, text: '✕', onclick: async () => {
-          if (!window.confirm(`Remove ${person.name}, their ${plural(count, 'wish', 'wishes')}, and any claims they made?`)) return;
-          try {
-            await api(`/api/admin/people/${person.id}`, { method: 'DELETE', admin: true });
-            if (me === person.id) setMe(null);
-            lastJson = '';
-            renderAdmin();
-          } catch (err) { toast(err.message, true); }
-        } }));
+      const reset = el('button', { class: 'btn small quiet', type: 'button', disabled: !person.hasPin, text: 'Reset PIN', onclick: async () => {
+        if (!window.confirm(`Reset the PIN for ${person.name}? They'll be signed out on every device and choose a new PIN the next time they tap their name.`)) return;
+        try {
+          await api(`/api/admin/people/${person.id}/reset-pin`, { method: 'POST', admin: true });
+          toast(`PIN reset. ${person.name} chooses a new one next time.`);
+          lastJson = '';
+          renderAdmin();
+        } catch (err) { toast(err.message, true); }
+      } });
+      const remove = el('button', { class: 'btn small quiet', type: 'button', text: 'Remove', onclick: async () => {
+        if (!window.confirm(`Remove ${person.name}, their ${plural(count, 'wish', 'wishes')}, and any claims they made?`)) return;
+        try {
+          await api(`/api/admin/people/${person.id}`, { method: 'DELETE', admin: true });
+          lastJson = '';
+          renderAdmin();
+        } catch (err) { toast(err.message, true); }
+      } });
+      return el('li', { class: 'person-row' },
+        el('div', { class: 'person-row-text' },
+          el('strong', { text: person.name }),
+          el('span', { class: 'muted', text: `${plural(count, 'wish', 'wishes')}, ${person.hasPin ? 'PIN set' : 'no PIN yet'}` })),
+        el('div', { class: 'person-row-actions' }, reset, remove));
     });
+
     return el('section', { class: 'panel people-admin' },
-      el('h3', { text: 'Names on the first screen' }),
-      el('div', { class: 'chips' }, chips.length ? chips : el('span', { class: 'muted', text: 'No names yet.' })),
+      el('h3', { text: 'Names and PINs' }),
+      el('p', { class: 'muted people-help', text: "Each person chooses their own PIN the first time they tap their name. If someone forgets theirs, reset it here. You never see anyone's PIN." }),
+      list.length ? el('ul', { class: 'people-list' }, list) : el('p', { class: 'muted', text: 'No names yet.' }),
       el('div', { class: 'form' }, form));
   }
 
   async function downloadCsv() {
     try {
-      const res = await fetch(`/api/admin/export.csv${me ? `?viewer=${encodeURIComponent(me)}` : ''}`, { headers: { Authorization: `Bearer ${adminToken}` } });
+      const res = await fetch('/api/admin/export.csv', { headers: { Authorization: `Bearer ${adminToken}`, ...(sessionToken ? { 'X-Wishlist-Session': sessionToken } : {}) } });
       if (res.status === 401) { setAdminToken(null); return renderAdmin(); }
       if (!res.ok) throw new Error("The CSV couldn't be made. Try again.");
       const blob = await res.blob();

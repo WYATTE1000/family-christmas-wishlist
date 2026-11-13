@@ -21,7 +21,7 @@ class Store {
     this.file = path.join(dataDir, 'wishlist.json');
     this.uploads = path.join(dataDir, 'uploads');
     fs.mkdirSync(this.uploads, { recursive: true });
-    this.data = { people: [], items: [] };
+    this.data = { people: [], items: [], sessions: [] };
     this._queue = Promise.resolve();
     this._load();
   }
@@ -46,6 +46,7 @@ class Store {
     this.data = {
       people: Array.isArray(parsed.people) ? parsed.people : [],
       items: Array.isArray(parsed.items) ? parsed.items : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
     };
   }
 

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const util = require('util');
 
 loadDotEnv(path.join(__dirname, '.env'));
 
@@ -93,8 +94,8 @@ function cleanNotes(value) {
   return value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, 500);
 }
 
-function fail(res, status, message) {
-  return res.status(status).json({ error: message });
+function fail(res, status, message, code) {
+  return res.status(status).json(code ? { error: message, code } : { error: message });
 }
 
 const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -122,6 +123,7 @@ function limiter(windowMs, max) {
 const writeLimit = limiter(10 * 60 * 1000, 150);
 const aiLimit = limiter(10 * 60 * 1000, 25);
 const loginLimit = limiter(15 * 60 * 1000, 8);
+const signInLimit = limiter(15 * 60 * 1000, 60);
 
 const aiDay = { date: '', count: 0 };
 /** Protects the Anthropic bill: per-visitor and whole-site daily caps on public AI calls. */
@@ -165,8 +167,9 @@ function remoteImage(value) {
 
 /*
  * THE SURPRISE RULE. Claim information for an item is only ever sent to someone
- * who is not the item's owner. For the owner (and for anyone who has not picked a
- * name) the `claim` field is simply absent, so their browser never holds it.
+ * who is not the item's owner. For the owner the `claim` field is simply absent,
+ * so their browser never holds it. Who the viewer is comes from their signed-in
+ * session (name + PIN), never from anything the browser merely claims.
  * Nothing else about an item changes when it is claimed: no timestamp, no order.
  */
 function itemFor(item, viewerId) {
@@ -182,27 +185,93 @@ function itemFor(item, viewerId) {
     createdAt: item.createdAt,
   };
   if (viewerId && viewerId !== item.personId) {
-    const claimer = item.claim ? store.person(item.claim.by) : null;
-    out.claim = item.claim ? { by: claimer ? claimer.name : 'Someone', mine: item.claim.by === viewerId } : null;
+    // Shoppers learn that a gift is taken, and whether it is theirs, but not who took it.
+    // Only the organizer view shows names.
+    out.claim = item.claim ? { mine: item.claim.by === viewerId } : null;
     if (item.removedAt) out.removed = true;
+    // Price help goes to whoever is buying the gift, and to nobody else.
+    if (item.claim && item.claim.by === viewerId && item.lastCheck) out.priceCheck = item.lastCheck;
   }
   return out;
 }
 
-function stateFor(viewerId) {
-  const viewer = viewerId ? store.person(viewerId) : null;
-  const id = viewer ? viewer.id : null;
+const publicPerson = (p) => ({ id: p.id, name: p.name, hasPin: Boolean(p.pin) });
+
+function stateFor(viewer) {
+  const people = store.data.people.map(publicPerson);
+  const features = { photoReading: ai.available(), priceSearch: ai.available() };
+  // Until someone signs in they get the names for the first screen and nothing else.
+  if (!viewer) return { me: null, people, items: [], features };
+  const id = viewer.id;
   const items = store.data.items
     // A wish its owner removed disappears for everyone, except that whoever already
     // claimed it (and the other shoppers) still see it, marked as removed.
-    .filter((item) => !item.removedAt || (id && id !== item.personId && item.claim))
+    .filter((item) => !item.removedAt || (id !== item.personId && item.claim))
     .map((item) => itemFor(item, id));
-  return {
-    people: store.data.people.map((p) => ({ id: p.id, name: p.name })),
-    items,
-    features: { photoReading: ai.available() },
-  };
+  return { me: { id, name: viewer.name }, people, items, features };
 }
+
+// ---------------------------------------------------- signing in with a PIN ----
+
+/*
+ * Each name is protected by a 4-digit PIN its owner chooses the first time they
+ * tap it. A correct PIN earns the device a long random session token, which it
+ * keeps and sends with every request. The server stores only a salted hash of
+ * the PIN and a hash of each token, so the data file gives neither away.
+ *
+ * Four digits is only 10,000 combinations, so a name locks for a while after a
+ * few wrong tries. A forgotten PIN is cleared from the organizer view.
+ */
+const scrypt = util.promisify(crypto.scrypt);
+const PIN_RULE = /^\d{4}$/;
+const PIN_TRIES = 5;
+const PIN_LOCK_MS = 15 * 60 * 1000;
+const MAX_SESSIONS_PER_PERSON = 12;
+const pinFails = new Map(); // personId -> { count, until }
+
+async function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = (await scrypt(String(pin), salt, 32)).toString('hex');
+  return { salt, hash };
+}
+
+async function pinMatches(person, pin) {
+  const given = Buffer.from((await hashPin(pin, person.pin.salt)).hash, 'hex');
+  const saved = Buffer.from(person.pin.hash, 'hex');
+  return given.length === saved.length && crypto.timingSafeEqual(given, saved);
+}
+
+const tokenHash = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+
+function sessionPerson(req) {
+  const token = req.get('x-wishlist-session');
+  if (!token || token.length > 200) return null;
+  const hash = tokenHash(token);
+  const session = store.data.sessions.find((s) => s.hash === hash);
+  return session ? store.person(session.personId) : null;
+}
+
+/** Signs a device in. The caller saves the store. */
+function openSession(person) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const theirs = store.data.sessions.filter((s) => s.personId === person.id);
+  if (theirs.length >= MAX_SESSIONS_PER_PERSON) store.data.sessions = store.data.sessions.filter((s) => s !== theirs[0]);
+  store.data.sessions.push({ hash: tokenHash(token), personId: person.id, createdAt: new Date().toISOString() });
+  return token;
+}
+
+function endSessions(personId) {
+  store.data.sessions = store.data.sessions.filter((s) => s.personId !== personId);
+  pinFails.delete(personId);
+}
+
+function requirePerson(req, res, next) {
+  const person = sessionPerson(req);
+  if (!person) return fail(res, 401, 'Tap your name and enter your PIN to carry on.', 'signin');
+  req.person = person;
+  next();
+}
+
+const nameTaken = (name) => store.data.people.some((p) => p.name.toLowerCase() === name.toLowerCase());
 
 // --------------------------------------------------------------- routes --------
 
@@ -210,19 +279,77 @@ app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 app.get('/api/state', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json(stateFor(typeof req.query.viewer === 'string' ? req.query.viewer : ''));
+  res.json(stateFor(sessionPerson(req)));
 });
 
+/** "Add my name": a new name and its PIN in one step. */
 app.post('/api/people', smallJson, limitWrites, wrap(async (req, res) => {
   const name = clean(req.body.name, 40);
+  const pin = String(req.body.pin || '');
   if (!name) return fail(res, 400, 'Type a name first.');
-  const existing = store.data.people.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (existing) return res.json({ person: { id: existing.id, name: existing.name }, existed: true });
+  if (!PIN_RULE.test(pin)) return fail(res, 400, 'Choose a PIN of 4 numbers.');
+  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
   if (store.data.people.length >= MAX_PEOPLE) return fail(res, 400, 'The name list is full. Ask the organizer to tidy it up.');
-  const person = { id: newId(), name, createdAt: new Date().toISOString() };
+  const hashed = await hashPin(pin);
+  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
+  const person = { id: newId(), name, createdAt: new Date().toISOString(), pin: hashed };
   store.data.people.push(person);
+  const token = openSession(person);
   await store.save();
-  res.status(201).json({ person: { id: person.id, name: person.name } });
+  res.status(201).json({ person: { id: person.id, name: person.name }, token });
+}));
+
+/** Tap a name, then either choose its PIN (first visit, `create`) or enter it. */
+app.post('/api/login', smallJson, wrap(async (req, res) => {
+  if (!signInLimit(req.ip)) return fail(res, 429, 'Too many tries from this device. Wait 15 minutes and try again.');
+  const person = store.person(req.body.personId);
+  const pin = String(req.body.pin || '');
+  const create = req.body.create === true;
+  if (!person) return fail(res, 404, "That name isn't on the list any more.");
+  if (!PIN_RULE.test(pin)) return fail(res, 400, 'A PIN is 4 numbers.');
+
+  if (!person.pin) {
+    // No PIN yet (new name, or the organizer reset it). Only an explicit "choose"
+    // sets one, so an old PIN typed after a reset can't quietly become the new PIN.
+    if (!create) return fail(res, 409, 'This name needs a new PIN. Choose one now.', 'choose-pin');
+    const hashed = await hashPin(pin);
+    if (person.pin) return fail(res, 409, 'This name already has a PIN. Enter it, or ask the organizer to reset it.', 'has-pin');
+    person.pin = hashed;
+  } else {
+    if (create) return fail(res, 409, 'This name already has a PIN. Enter it, or ask the organizer to reset it.', 'has-pin');
+    const now = Date.now();
+    let lock = pinFails.get(person.id);
+    if (lock && lock.until && lock.until <= now) { pinFails.delete(person.id); lock = null; }
+    if (lock && lock.until) {
+      const minutes = Math.max(1, Math.ceil((lock.until - now) / 60000));
+      return fail(res, 429, `Too many wrong tries. This name is locked for ${minutes} more ${minutes === 1 ? 'minute' : 'minutes'}. The organizer can reset the PIN.`);
+    }
+    if (!(await pinMatches(person, pin))) {
+      const count = (lock ? lock.count : 0) + 1;
+      if (count >= PIN_TRIES) {
+        pinFails.set(person.id, { count: 0, until: now + PIN_LOCK_MS });
+        return fail(res, 429, 'Too many wrong tries. This name is locked for 15 minutes. The organizer can reset the PIN.');
+      }
+      pinFails.set(person.id, { count, until: 0 });
+      const left = PIN_TRIES - count;
+      return fail(res, 403, `That PIN isn't right. ${left} ${left === 1 ? 'try' : 'tries'} left.`);
+    }
+    pinFails.delete(person.id);
+  }
+  const token = openSession(person);
+  await store.save();
+  res.json({ person: { id: person.id, name: person.name }, token });
+}));
+
+app.post('/api/logout', wrap(async (req, res) => {
+  const token = req.get('x-wishlist-session');
+  if (token) {
+    const hash = tokenHash(token);
+    const before = store.data.sessions.length;
+    store.data.sessions = store.data.sessions.filter((s) => s.hash !== hash);
+    if (store.data.sessions.length !== before) await store.save();
+  }
+  res.json({ ok: true });
 }));
 
 function readItemFields(body) {
@@ -238,9 +365,8 @@ function readItemFields(body) {
   return fields;
 }
 
-app.post('/api/items', photoJson, limitWrites, wrap(async (req, res) => {
-  const person = store.person(req.body.personId);
-  if (!person) return fail(res, 400, 'Pick your name again, then add this wish.');
+app.post('/api/items', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const person = req.person;
   const fields = readItemFields(req.body);
   if (!fields.title) return fail(res, 400, 'Give this wish a name so everyone knows what it is.');
   if (fields.urlInvalid) return fail(res, 400, "That link doesn't look like a web address. Fix it or clear it.");
@@ -272,15 +398,15 @@ app.post('/api/items', photoJson, limitWrites, wrap(async (req, res) => {
   res.status(201).json({ item: itemFor(item, person.id) });
 }));
 
-/** Owners edit their own wishes. With no logins this is an honor system by design. */
+/** Owners edit their own wishes; the owner is whoever is signed in. */
 function ownedItem(req, res) {
   const item = store.item(req.params.id);
   if (!item || item.removedAt) { fail(res, 404, 'That wish is no longer on the list.'); return null; }
-  if (!req.body.viewer || req.body.viewer !== item.personId) { fail(res, 403, 'Only the person whose list this is can change it.'); return null; }
+  if (req.person.id !== item.personId) { fail(res, 403, 'Only the person whose list this is can change it.'); return null; }
   return item;
 }
 
-app.patch('/api/items/:id', smallJson, limitWrites, wrap(async (req, res) => {
+app.patch('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const item = ownedItem(req, res);
   if (!item) return;
   const fields = readItemFields(req.body);
@@ -291,7 +417,7 @@ app.patch('/api/items/:id', smallJson, limitWrites, wrap(async (req, res) => {
   res.json({ item: itemFor(item, item.personId) });
 }));
 
-app.delete('/api/items/:id', smallJson, limitWrites, wrap(async (req, res) => {
+app.delete('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const item = ownedItem(req, res);
   if (!item) return;
   if (item.claim) {
@@ -306,16 +432,12 @@ app.delete('/api/items/:id', smallJson, limitWrites, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/items/:id/claim', smallJson, limitWrites, wrap(async (req, res) => {
+app.post('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const item = store.item(req.params.id);
-  const viewer = store.person(req.body.viewer);
-  if (!viewer) return fail(res, 400, 'Pick your name first.');
+  const viewer = req.person;
   if (!item || item.removedAt) return fail(res, 404, 'That wish is no longer on the list.');
   if (item.personId === viewer.id) return fail(res, 400, "You can't claim something on your own list.");
-  if (item.claim && item.claim.by !== viewer.id) {
-    const other = store.person(item.claim.by);
-    return fail(res, 409, `${other ? other.name : 'Someone'} already claimed this one.`);
-  }
+  if (item.claim && item.claim.by !== viewer.id) return fail(res, 409, 'Someone already claimed this one.');
   if (!item.claim) {
     item.claim = { by: viewer.id, at: new Date().toISOString() };
     await store.save();
@@ -323,10 +445,9 @@ app.post('/api/items/:id/claim', smallJson, limitWrites, wrap(async (req, res) =
   res.json({ item: itemFor(item, viewer.id) });
 }));
 
-app.delete('/api/items/:id/claim', smallJson, limitWrites, wrap(async (req, res) => {
+app.delete('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const item = store.item(req.params.id);
-  const viewer = store.person(req.body.viewer);
-  if (!viewer) return fail(res, 400, 'Pick your name first.');
+  const viewer = req.person;
   if (!item) return fail(res, 404, 'That wish is no longer on the list.');
   if (item.personId === viewer.id) return fail(res, 400, "You can't change claims on your own list.");
   if (item.claim && item.claim.by !== viewer.id) return fail(res, 403, 'Only the person who claimed it can undo that.');
@@ -346,7 +467,7 @@ app.delete('/api/items/:id/claim', smallJson, limitWrites, wrap(async (req, res)
 
 // ------------------------------------------------ link and photo helpers -------
 
-app.post('/api/preview-link', smallJson, limitWrites, wrap(async (req, res) => {
+app.post('/api/preview-link', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const url = normalizeUrl(clean(req.body.url, 4000));
   if (!url) return fail(res, 400, "That doesn't look like a link. It should start with https://");
   let page;
@@ -369,7 +490,7 @@ app.post('/api/preview-link', smallJson, limitWrites, wrap(async (req, res) => {
   res.json(out);
 }));
 
-app.post('/api/read-photo', photoJson, limitWrites, wrap(async (req, res) => {
+app.post('/api/read-photo', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const image = decodeImage(req.body.image);
   if (!image) return fail(res, 400, "That photo couldn't be read. Try a different photo or a screenshot.");
   const empty = { title: '', price: '', url: '', notes: '', confident: false, read: false };
@@ -446,10 +567,10 @@ function adminRows(viewerId) {
 
 app.get('/api/admin/items', requireAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const viewer = store.person(String(req.query.viewer || ''));
+  const viewer = sessionPerson(req);
   res.json({
     rows: adminRows(viewer ? viewer.id : ''),
-    people: store.data.people.map((p) => ({ id: p.id, name: p.name })),
+    people: store.data.people.map(publicPerson),
     priceSearch: ai.available(),
   });
 });
@@ -462,7 +583,7 @@ function csvCell(value) {
 }
 
 app.get('/api/admin/export.csv', requireAdmin, (req, res) => {
-  const viewer = store.person(String(req.query.viewer || ''));
+  const viewer = sessionPerson(req);
   const date = (iso) => (iso ? iso.slice(0, 10) : '');
   const header = ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed by', 'Claimed on', 'Added on', 'Added as', 'Latest price found', 'Found at', 'Found link', 'Price checked on'];
   const lines = [header.map(csvCell).join(',')];
@@ -492,6 +613,28 @@ app.delete('/api/admin/items/:id', requireAdmin, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+/** The organizer adds a name ahead of time; its owner picks the PIN on their first visit. */
+app.post('/api/admin/people', smallJson, requireAdmin, wrap(async (req, res) => {
+  const name = clean(req.body.name, 40);
+  if (!name) return fail(res, 400, 'Type a name first.');
+  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list.');
+  if (store.data.people.length >= MAX_PEOPLE) return fail(res, 400, 'The name list is full. Remove a name first.');
+  const person = { id: newId(), name, createdAt: new Date().toISOString() };
+  store.data.people.push(person);
+  await store.save();
+  res.status(201).json({ person: publicPerson(person) });
+}));
+
+/** Forgotten PIN: clear it, sign that person out everywhere, and lift any lock. They choose a new PIN next visit. */
+app.post('/api/admin/people/:id/reset-pin', requireAdmin, wrap(async (req, res) => {
+  const person = store.person(req.params.id);
+  if (!person) return fail(res, 404, 'That name is already gone.');
+  delete person.pin;
+  endSessions(person.id);
+  await store.save();
+  res.json({ person: publicPerson(person) });
+}));
+
 app.delete('/api/admin/people/:id', requireAdmin, wrap(async (req, res) => {
   const person = store.person(req.params.id);
   if (!person) return fail(res, 404, 'That name is already gone.');
@@ -499,6 +642,7 @@ app.delete('/api/admin/people/:id', requireAdmin, wrap(async (req, res) => {
   store.data.items = store.data.items.filter((i) => i.personId !== person.id);
   for (const item of store.data.items) if (item.claim && item.claim.by === person.id) item.claim = null;
   store.data.people = store.data.people.filter((p) => p.id !== person.id);
+  endSessions(person.id);
   await Promise.all(theirs.map((i) => store.removeImage(i.imageFile)));
   await store.save();
   res.json({ ok: true, removedItems: theirs.length });
@@ -530,11 +674,14 @@ async function runPriceCheck(item, mode) {
   return { kind: 'compare', ...result };
 }
 
-app.post('/api/admin/items/:id/price-check', smallJson, requireAdmin, (req, res) => {
-  const item = store.item(req.params.id);
-  if (!item) return fail(res, 404, 'That wish is no longer on the list.');
-  const mode = item.url && req.body.mode !== 'compare' ? 'link' : 'compare';
-  if (mode === 'compare' && !ai.available()) return fail(res, 503, 'Searching shops needs an Anthropic API key. Set ANTHROPIC_API_KEY on the server.');
+const modeFor = (item, asked) => (item.url && asked !== 'compare' ? 'link' : 'compare');
+const runningJob = (itemId, mode) => [...jobs.values()].find((j) => j.status === 'running' && j.itemId === itemId && j.mode === mode) || null;
+const jobView = (job) => ({ status: job.status, mode: job.mode, result: job.result || null, error: job.error || null });
+
+/** Starts a price check in the background. A second request for the same wish joins the one already running. */
+function startPriceCheck(item, mode) {
+  const existing = runningJob(item.id, mode);
+  if (existing) return existing;
   const job = { id: newId(), status: 'running', mode, itemId: item.id, startedAt: Date.now() };
   jobs.set(job.id, job);
   runPriceCheck({ ...item }, mode).then(async (result) => {
@@ -555,6 +702,15 @@ app.post('/api/admin/items/:id/price-check', smallJson, requireAdmin, (req, res)
     const explained = err && (err.status !== undefined || /Claude|Anthropic|Web search/.test(String(err.message)));
     job.error = explained ? err.message : 'The price check hit a snag. Try again.';
   });
+  return job;
+}
+
+app.post('/api/admin/items/:id/price-check', smallJson, requireAdmin, (req, res) => {
+  const item = store.item(req.params.id);
+  if (!item) return fail(res, 404, 'That wish is no longer on the list.');
+  const mode = modeFor(item, req.body.mode);
+  if (mode === 'compare' && !ai.available()) return fail(res, 503, 'Searching shops needs an Anthropic API key. Set ANTHROPIC_API_KEY on the server.');
+  const job = startPriceCheck(item, mode);
   res.status(202).json({ jobId: job.id, mode });
 });
 
@@ -562,7 +718,61 @@ app.get('/api/admin/jobs/:id', requireAdmin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const job = jobs.get(req.params.id);
   if (!job) return fail(res, 404, 'That price check expired. Run it again.');
-  res.json({ status: job.status, mode: job.mode, result: job.result || null, error: job.error || null });
+  res.json(jobView(job));
+});
+
+// ------------------------------------------ price help for gift buyers --------
+
+/*
+ * Anyone who has claimed a gift can run the same price search the organizer has,
+ * but only for the gifts they claimed. Results are shown to that buyer (and the
+ * organizer), never to the person the gift is for.
+ *
+ * Searches cost money, so buyers get guard rails the organizer doesn't have: a
+ * result is reused for a few hours instead of searching again, each visitor can
+ * only start a handful in a row, and the whole family shares a daily cap.
+ */
+const searchLimitSetting = Number(process.env.PRICE_SEARCH_DAILY_LIMIT);
+const PRICE_SEARCH_DAILY_LIMIT = process.env.PRICE_SEARCH_DAILY_LIMIT && Number.isFinite(searchLimitSetting) ? searchLimitSetting : 40;
+const PRICE_REUSE_MS = 6 * 60 * 60 * 1000;
+const buyerSearchLimit = limiter(10 * 60 * 1000, 6);
+const searchDay = { date: '', count: 0 };
+
+function buyerSearchAllowed(req) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (searchDay.date !== today) { searchDay.date = today; searchDay.count = 0; }
+  if (searchDay.count >= PRICE_SEARCH_DAILY_LIMIT) return false;
+  if (!buyerSearchLimit(req.ip)) return false;
+  searchDay.count += 1;
+  return true;
+}
+
+const NOT_YOUR_GIFT = 'You can look up prices for gifts you have claimed.';
+
+app.post('/api/items/:id/price-check', smallJson, limitWrites, requirePerson, (req, res) => {
+  const viewer = req.person;
+  const item = store.item(req.params.id);
+  // Same answer whether the wish is unclaimed, claimed by someone else, or the
+  // viewer's own, so this can't be used to find out if a wish has been claimed.
+  if (!item || !item.claim || item.claim.by !== viewer.id) return fail(res, 403, NOT_YOUR_GIFT);
+  const mode = modeFor(item, req.body.mode);
+  if (mode === 'compare' && !ai.available()) return fail(res, 503, "Searching shops isn't set up yet. Ask the organizer.");
+
+  const last = item.lastCheck;
+  if (last && last.result && last.result.kind === mode && Date.now() - Date.parse(last.at) < PRICE_REUSE_MS) {
+    return res.json({ result: last.result, reused: true });
+  }
+  const job = runningJob(item.id, mode) || (buyerSearchAllowed(req) ? startPriceCheck(item, mode) : null);
+  if (!job) return fail(res, 429, 'Price search has been used a lot today. Try again later, or ask the organizer to run it.');
+  res.status(202).json({ jobId: job.id, mode });
+});
+
+app.get('/api/jobs/:id', requirePerson, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const job = jobs.get(req.params.id);
+  const item = job ? store.item(job.itemId) : null;
+  if (!job || !item || !item.claim || item.claim.by !== req.person.id) return fail(res, 404, 'That price check expired. Run it again.');
+  res.json(jobView(job));
 });
 
 // --------------------------------------------------------------- static --------

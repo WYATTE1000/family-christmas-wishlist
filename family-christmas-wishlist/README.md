@@ -2,17 +2,18 @@
 
 One link for the whole family. Everyone taps their name, adds wishes by pasting a
 link, snapping a photo or typing an idea, and marks what they're buying so nobody
-doubles up. No accounts, no passwords, built for iPhones first.
+doubles up. No email or accounts: each person just picks a 4-digit PIN. It is built for iPhones first.
 
 ## What's in the box
 
 | | |
 |---|---|
-| **First screen** | Pick your name from the ornaments, or add it. The phone remembers you. |
+| **First screen** | Tap your name and enter your 4-digit PIN (you choose it the first time). The phone stays signed in. |
 | **Paste a link** | The server fetches the page and fills in the name, picture and price. |
 | **Photo or screenshot** | Claude reads the image and fills in the product name, price and any visible link. You confirm or fix it before saving. |
 | **Type an idea** | Name, plus optional price, link and notes (size, color). |
-| **Everyone's lists** | One page, grouped by person, with a **Claim this gift** button. |
+| **Everyone's lists** | One page, grouped by person, with a **Claim this gift** button. Others see only that a gift is claimed, not who claimed it. |
+| **I'm buying** | Each person's claimed gifts, with the same price search the organizer has. Only the buyer sees it. |
 | **Surprise rule** | You never see claims on your own list. The server doesn't send them to you at all. |
 | **Organizer view** | `your-link/#admin`, behind a passcode. Every wish in one table, CSV export, and a price search per wish. |
 | **Storage** | One JSON file and a folder of photos on disk. Survives reloads, restarts and redeploys. |
@@ -66,13 +67,14 @@ It gets an ornament icon and opens like an app.
 
 | Variable | What it does |
 |---|---|
-| `ADMIN_PASSCODE` | Passcode for the organizer view. If unset, the organizer view stays locked. |
+| `ADMIN_PASSCODE` | Passcode for the organizer view (separate from the family's PINs). If unset, the organizer view stays locked. |
 | `ANTHROPIC_API_KEY` | Enables photo reading and price search. Get one at [platform.claude.com](https://platform.claude.com). |
 | `FAMILY_NAMES` | Comma-separated names to pre-load on the first screen. |
 | `DATA_DIR` | Where `wishlist.json` and `uploads/` live. Default `./data` (`/data` in Docker). |
 | `ANTHROPIC_MODEL` | Default `claude-sonnet-5-5`. |
 | `ANTHROPIC_WORKSPACE_ID` | Only needed if the API key was created without choosing a workspace. |
 | `AI_DAILY_LIMIT` | Daily cap on photo and link lookups by the family. Default 300. |
+| `PRICE_SEARCH_DAILY_LIMIT` | Daily cap on price searches started by gift buyers. Default 40. `0` keeps price search organizer-only. |
 | `SHOPPING_COUNTRY` | Two-letter country for price searches. Default `US`. |
 
 ## How the clever parts work
@@ -88,7 +90,7 @@ instructions to report only what is visible (name, price, link, size or color),
 and the result lands in the same editable card. If reading fails, the photo is
 still attached and the person types the name.
 
-**Price search (organizer view).**
+**Price search (organizer view, and “I'm buying” for gifts you claimed).**
 - *Check price* (wishes with a link): reads the current price from the linked
   page; if the shop hides it, falls back to a web search for that shop.
 - *Compare shops* / *Find best price*: Claude searches the web for the same
@@ -109,16 +111,25 @@ Web search must be enabled for your organization in the Claude Console
 
 ## Things worth knowing
 
-- **"No login" is an honor system.** Anyone with the link can tap any name. The
-  server never sends a person the claims on their own list, but nothing stops
-  Grandpa from tapping Grandma's name to peek. That is the trade for having no
-  passwords. Share the link only with family.
+- **PINs stop peeking.** Each name has a 4-digit PIN its owner chooses on their
+  first visit. The server works out who you are from your signed-in device, so
+  tapping someone else's name gets you a PIN prompt, not their view. A name locks
+  for 15 minutes after 5 wrong tries. PINs are stored hashed; nobody, including
+  the organizer, can read them.
+- **Forgotten PIN.** In the organizer view, under "Names and PINs", click
+  **Reset PIN**. That person is signed out everywhere and chooses a new PIN the
+  next time they tap their name.
+- **What a PIN can't do.** It won't stop someone using a relative's unlocked
+  phone, or grabbing a name before its owner has set a PIN (reset it if that
+  happens). Share the link only with family.
 - **The organizer is family too.** In the organizer view, claims on the list of
   whoever is selected on that device are hidden, in the table and in the CSV.
 - **Removing a wish someone already claimed** hides it from its owner but keeps
   it visible (marked as removed) for the shoppers, so the buyer finds out.
 - **Spending guards.** Lookups are rate-limited per visitor and capped per day
-  (`AI_DAILY_LIMIT`) so a stray link can't run up the Claude bill.
+  (`AI_DAILY_LIMIT`) so a stray link can't run up the Claude bill. Price searches
+  by gift buyers have their own cap (`PRICE_SEARCH_DAILY_LIMIT`), and a result is
+  reused for six hours instead of searching again.
 - **Backups.** Copy the data folder. `wishlist.json` is plain, readable JSON, and
   the previous version is kept beside it as `wishlist.json.bak`.
 

@@ -43,15 +43,29 @@ let server;
 let shopServer;
 let admin;
 
-async function call(pathname, { method = 'GET', body, token } = {}) {
+/** `as` is a person's session token (from signing in with their PIN); `token` is the organizer's. */
+async function call(pathname, { method = 'GET', body, token, as } = {}) {
   const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (as) headers['X-Wishlist-Session'] = as;
   const res = await fetch(base + pathname, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* csv etc. */ }
   return { status: res.status, json, text, headers: res.headers };
+}
+
+const signIn = (personId, pin, create = false) => call('/api/login', { method: 'POST', body: { personId, pin, create } });
+
+async function finished(jobPath, opts) {
+  for (let i = 0; i < 60; i += 1) {
+    const poll = await call(jobPath, opts);
+    assert.equal(poll.status, 200);
+    if (poll.json.status === 'done') return poll.json.result;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('price check never finished');
 }
 
 test.before(async () => {
@@ -75,116 +89,233 @@ test.after(() => {
 });
 
 const ids = {};
+const sess = {}; // session tokens, one per signed-in person
 
-test('names: seeded from FAMILY_NAMES, added once, trimmed', async () => {
+test('names and PINs: first tap chooses a PIN, "Add my name" sets one too', async () => {
   const state = (await call('/api/state')).json;
-  assert.deepEqual(state.people.map((p) => p.name), ['Nana', 'Pop']);
+  assert.deepEqual(state.people.map((p) => [p.name, p.hasPin]), [['Nana', false], ['Pop', false]]);
+  assert.equal(state.me, null);
   ids.nana = state.people[0].id;
   ids.pop = state.people[1].id;
 
-  const added = await call('/api/people', { method: 'POST', body: { name: '  Aunt   Sue ' } });
+  // A seeded name has no PIN: entering one does nothing until you explicitly choose it.
+  const early = await signIn(ids.nana, '1111');
+  assert.equal(early.status, 409);
+  assert.equal(early.json.code, 'choose-pin');
+  for (const bad of ['', '12', '12345', 'abcd', '12 4']) assert.equal((await signIn(ids.nana, bad, true)).status, 400, `PIN "${bad}"`);
+
+  const nana = await signIn(ids.nana, '1111', true);
+  assert.equal(nana.status, 200);
+  assert.match(nana.json.token, /^[a-f0-9]{64}$/);
+  sess.nana = nana.json.token;
+  sess.pop = (await signIn(ids.pop, '2222', true)).json.token;
+
+  // Once set, nobody can "choose" it again.
+  const again = await signIn(ids.nana, '9999', true);
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'has-pin');
+
+  const added = await call('/api/people', { method: 'POST', body: { name: '  Aunt   Sue ', pin: '3333' } });
   assert.equal(added.status, 201);
   assert.equal(added.json.person.name, 'Aunt Sue');
   ids.sue = added.json.person.id;
+  sess.sue = added.json.token;
 
-  const again = await call('/api/people', { method: 'POST', body: { name: 'aunt sue' } });
-  assert.equal(again.json.person.id, ids.sue, 'same name returns the same person');
-  assert.equal((await call('/api/people', { method: 'POST', body: { name: '   ' } })).status, 400);
+  // Adding a name that exists is refused; it must never hand out a way in.
+  const dupe = await call('/api/people', { method: 'POST', body: { name: 'aunt sue', pin: '4444' } });
+  assert.equal(dupe.status, 409);
+  assert.ok(!dupe.json.token);
+  assert.equal((await call('/api/people', { method: 'POST', body: { name: '   ', pin: '4444' } })).status, 400);
+  assert.equal((await call('/api/people', { method: 'POST', body: { name: 'No Pin' } })).status, 400);
+
+  const mine = (await call('/api/state', { as: sess.sue })).json;
+  assert.deepEqual(mine.me, { id: ids.sue, name: 'Aunt Sue' });
+  assert.ok(mine.people.every((p) => p.hasPin));
+  // PINs are stored hashed, and tokens too.
+  const disk = JSON.stringify(store.data);
+  assert.ok(!disk.includes(sess.sue) && !/"pin":\s*"\d{4}"/.test(disk) && !disk.includes('"3333"'));
+});
+
+test('no peeking: you are who your PIN says you are, not who you claim to be', async () => {
+  // Without signing in: names only, and nothing can be changed.
+  const anon = (await call('/api/state')).json;
+  assert.deepEqual(anon.items, []);
+  for (const [pathname, method] of [['/api/items', 'POST'], ['/api/preview-link', 'POST'], ['/api/read-photo', 'POST'], ['/api/items/x/claim', 'POST'], ['/api/items/x/price-check', 'POST'], ['/api/jobs/x', 'GET']]) {
+    const res = await call(pathname, { method, body: method === 'POST' ? { personId: ids.nana, viewer: ids.nana, title: 'x' } : undefined });
+    assert.equal(res.status, 401, pathname);
+    assert.equal(res.json.code, 'signin');
+  }
+  // The old trick of just naming someone no longer works.
+  const spoofed = (await call(`/api/state?viewer=${ids.nana}`)).json;
+  assert.equal(spoofed.me, null);
+  assert.equal((await call('/api/state', { as: 'made-up-token' })).json.me, null);
+
+  // Wrong PINs: counted, then the name locks. The right PIN doesn't help while locked.
+  const locky = await call('/api/people', { method: 'POST', body: { name: 'Locky', pin: '5555' } });
+  const wrong1 = await signIn(locky.json.person.id, '0000');
+  assert.equal(wrong1.status, 403);
+  assert.match(wrong1.json.error, /4 tries left/);
+  assert.equal((await signIn(locky.json.person.id, '5555')).status, 200, 'the right PIN works and clears the count');
+  for (let i = 0; i < 4; i += 1) assert.equal((await signIn(locky.json.person.id, '0000')).status, 403);
+  assert.equal((await signIn(locky.json.person.id, '0000')).status, 429, 'fifth wrong try locks the name');
+  const locked = await signIn(locky.json.person.id, '5555');
+  assert.equal(locked.status, 429);
+  assert.match(locked.json.error, /locked for 15 more minutes/);
+  // A device that was already signed in keeps working.
+  assert.equal((await call('/api/state', { as: locky.json.token })).json.me.name, 'Locky');
+
+  // Organizer reset: PIN gone, lock lifted, every device signed out, new PIN chosen on the next visit.
+  admin = (await call('/api/admin/login', { method: 'POST', body: { passcode: 'sleighbells' } })).json.token;
+  assert.equal((await call(`/api/admin/people/${locky.json.person.id}/reset-pin`, { method: 'POST' })).status, 401);
+  const reset = await call(`/api/admin/people/${locky.json.person.id}/reset-pin`, { method: 'POST', token: admin });
+  assert.equal(reset.status, 200);
+  assert.equal(reset.json.person.hasPin, false);
+  assert.equal((await call('/api/state', { as: locky.json.token })).json.me, null, 'old devices are signed out');
+  assert.equal((await signIn(locky.json.person.id, '5555')).json.code, 'choose-pin', 'the old PIN no longer opens anything');
+  const fresh = await signIn(locky.json.person.id, '6666', true);
+  assert.equal(fresh.status, 200);
+  assert.equal((await signIn(locky.json.person.id, '6666')).status, 200);
+
+  // Signing out ends just that device.
+  assert.equal((await call('/api/logout', { method: 'POST', as: fresh.json.token })).status, 200);
+  assert.equal((await call('/api/state', { as: fresh.json.token })).json.me, null);
+
+  // The organizer can add a name ahead of time; it has no PIN until its owner picks one.
+  const pre = await call('/api/admin/people', { method: 'POST', token: admin, body: { name: 'Uncle Bo' } });
+  assert.equal(pre.status, 201);
+  assert.equal(pre.json.person.hasPin, false);
+  assert.equal((await call('/api/admin/people', { method: 'POST', body: { name: 'Sneaky' } })).status, 401);
+  for (const id of [locky.json.person.id, pre.json.person.id]) await call(`/api/admin/people/${id}`, { method: 'DELETE', token: admin });
+  assert.equal(store.data.sessions.filter((s) => s.personId === locky.json.person.id).length, 0);
 });
 
 test('wishes: idea, link and photo all save; bad input is refused', async () => {
-  const idea = await call('/api/items', { method: 'POST', body: { personId: ids.nana, source: 'idea', title: 'Warm slippers', notes: 'Size 8\nBlue' } });
+  const idea = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'idea', title: 'Warm slippers', notes: 'Size 8\nBlue' } });
   assert.equal(idea.status, 201);
   ids.slippers = idea.json.item.id;
   assert.equal(idea.json.item.notes, 'Size 8\nBlue');
 
-  const link = await call('/api/items', { method: 'POST', body: { personId: ids.nana, source: 'link', title: 'Stand mixer', url: 'look at this https://example.com/mixer!', price: '$329.99', imageUrl: 'https://cdn.example.com/m.jpg' } });
+  const link = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'link', title: 'Stand mixer', url: 'look at this https://example.com/mixer!', price: '$329.99', imageUrl: 'https://cdn.example.com/m.jpg' } });
   assert.equal(link.json.item.url, 'https://example.com/mixer');
   assert.equal(link.json.item.image, 'https://cdn.example.com/m.jpg');
   ids.mixer = link.json.item.id;
 
-  const photo = await call('/api/items', { method: 'POST', body: { personId: ids.pop, source: 'photo', title: 'Fishing reel', image: PNG } });
+  // Naming someone else in the request changes nothing: the wish goes on your own list.
+  const photo = await call('/api/items', { method: 'POST', as: sess.pop, body: { personId: ids.nana, source: 'photo', title: 'Fishing reel', image: PNG } });
   assert.equal(photo.status, 201);
+  assert.equal(photo.json.item.personId, ids.pop);
   assert.match(photo.json.item.image, /^\/uploads\/[a-f0-9]+\.png$/);
   ids.reel = photo.json.item.id;
   const served = await fetch(base + photo.json.item.image);
   assert.equal(served.status, 200);
   assert.equal(served.headers.get('content-type'), 'image/png');
 
-  assert.equal((await call('/api/items', { method: 'POST', body: { personId: ids.nana, title: '' } })).status, 400);
-  assert.equal((await call('/api/items', { method: 'POST', body: { personId: 'nobody', title: 'x' } })).status, 400);
-  assert.equal((await call('/api/items', { method: 'POST', body: { personId: ids.nana, title: 'x', url: 'javascript:alert(1)' } })).status, 400);
-  assert.equal((await call('/api/items', { method: 'POST', body: { personId: ids.nana, title: 'x', image: 'data:image/png;base64,AAAA' } })).status, 400, 'a fake image is refused');
-  const sneaky = await call('/api/items', { method: 'POST', body: { personId: ids.pop, title: 'Socks', imageUrl: 'javascript:alert(1)' } });
+  assert.equal((await call('/api/items', { method: 'POST', as: sess.nana, body: { title: '' } })).status, 400);
+  assert.equal((await call('/api/items', { method: 'POST', as: sess.nana, body: { title: 'x', url: 'javascript:alert(1)' } })).status, 400);
+  assert.equal((await call('/api/items', { method: 'POST', as: sess.nana, body: { title: 'x', image: 'data:image/png;base64,AAAA' } })).status, 400, 'a fake image is refused');
+  const sneaky = await call('/api/items', { method: 'POST', as: sess.pop, body: { title: 'Socks', imageUrl: 'javascript:alert(1)' } });
   assert.equal(sneaky.json.item.image, '', 'non-https picture addresses are dropped');
   ids.socks = sneaky.json.item.id;
 });
 
 test('THE SURPRISE RULE: owners never receive claim info about their own wishes', async () => {
-  const before = (await call(`/api/state?viewer=${ids.nana}`)).text;
+  const before = (await call('/api/state', { as: sess.nana })).text;
 
-  const claimed = await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', body: { viewer: ids.sue } });
+  const claimed = await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', as: sess.sue });
   assert.equal(claimed.status, 200);
-  assert.deepEqual(claimed.json.item.claim, { by: 'Aunt Sue', mine: true });
+  assert.deepEqual(claimed.json.item.claim, { mine: true });
 
   // Owner: byte-for-byte the same answer as before the claim.
-  const after = (await call(`/api/state?viewer=${ids.nana}`)).text;
+  const after = (await call('/api/state', { as: sess.nana })).text;
   assert.equal(after, before, "the owner's view must not change at all when a wish is claimed");
   const nanaOwn = JSON.parse(after).items.filter((i) => i.personId === ids.nana);
   assert.ok(nanaOwn.length >= 2);
   for (const item of nanaOwn) assert.ok(!('claim' in item), 'no claim field on own wishes');
-  assert.ok(!after.includes('Aunt Sue":') && !/"claim":\s*\{[^}]*"mine":true/.test(after));
+  assert.ok(!after.includes('"mine":true'));
 
-  // Someone else shopping sees who claimed it.
-  const pop = (await call(`/api/state?viewer=${ids.pop}`)).json;
-  assert.deepEqual(pop.items.find((i) => i.id === ids.slippers).claim, { by: 'Aunt Sue', mine: false });
+  // Someone else shopping sees that it is claimed, but not by whom.
+  const pop = (await call('/api/state', { as: sess.pop })).json;
+  assert.deepEqual(pop.items.find((i) => i.id === ids.slippers).claim, { mine: false });
   assert.equal(pop.items.find((i) => i.id === ids.mixer).claim, null);
   assert.ok(!('claim' in pop.items.find((i) => i.id === ids.reel)), 'Pop still cannot see claims on his own list');
-
-  // No name picked, or a made-up one: no claim info at all.
-  for (const who of ['', '?viewer=made-up']) {
-    const anon = (await call(`/api/state${who}`)).json;
-    for (const item of anon.items) assert.ok(!('claim' in item));
-  }
 });
 
 test('claims: not your own, no double claims, only the claimer can undo', async () => {
-  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', body: { viewer: ids.nana } })).status, 400);
-  const clash = await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', body: { viewer: ids.pop } });
+  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', as: sess.nana })).status, 400);
+  const clash = await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', as: sess.pop });
   assert.equal(clash.status, 409);
-  assert.match(clash.json.error, /Aunt Sue already claimed/);
-  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', body: { viewer: ids.pop } })).status, 403);
-  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', body: { viewer: ids.nana } })).status, 400);
-  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', body: { viewer: 'nobody' } })).status, 400);
+  assert.equal(clash.json.error, 'Someone already claimed this one.');
+  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', as: sess.pop })).status, 403);
+  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', as: sess.nana })).status, 400);
+  // Pop's session with Sue's id in the body is still Pop.
+  assert.equal((await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', as: sess.pop, body: { viewer: ids.sue } })).status, 403);
+});
+
+test('gift buyers: price search only for gifts you claimed, never shown to the owner', async () => {
+  const ownerBefore = (await call('/api/state', { as: sess.nana })).text;
+  const ask = (as, mode) => call(`/api/items/${ids.slippers}/price-check`, { method: 'POST', as, body: { mode } });
+
+  // Sue claimed the slippers. Pop (didn't claim) and Nana (owner) get the same refusal.
+  assert.equal((await ask(sess.pop)).status, 403);
+  const owner = await ask(sess.nana);
+  assert.equal(owner.status, 403);
+  assert.equal(owner.text, (await call(`/api/items/${ids.mixer}/price-check`, { method: 'POST', as: sess.nana, body: {} })).text,
+    'the owner gets the same answer for a claimed and an unclaimed wish');
+  assert.equal((await call(`/api/items/${ids.mixer}/price-check`, { method: 'POST', as: sess.sue, body: {} })).status, 403, 'unclaimed wish');
+
+  const start = await ask(sess.sue);
+  assert.equal(start.status, 202);
+  assert.equal(start.json.mode, 'compare');
+  // Nobody but the buyer can read the running search.
+  assert.equal((await call(`/api/jobs/${start.json.jobId}`, { as: sess.pop })).status, 404);
+  assert.equal((await call(`/api/jobs/${start.json.jobId}`, { as: sess.nana })).status, 404);
+  assert.equal((await call(`/api/jobs/${start.json.jobId}`)).status, 401);
+  const result = await finished(`/api/jobs/${start.json.jobId}`, { as: sess.sue });
+  assert.deepEqual(result.offers.map((o) => o.price), [27.5, 31]);
+  assert.equal(result.alternatives.length, 2);
+  for (let i = 0; i < 40 && !store.item(ids.slippers).lastCheck; i += 1) await new Promise((r) => setTimeout(r, 25));
+
+  // The saved result rides along for the buyer only.
+  const sue = (await call('/api/state', { as: sess.sue })).json;
+  assert.equal(sue.items.find((i) => i.id === ids.slippers).priceCheck.best.priceText, '$27.50');
+  assert.ok(!(await call('/api/state', { as: sess.pop })).text.includes('priceCheck'), 'other shoppers do not get the results');
+  assert.equal((await call('/api/state', { as: sess.nana })).text, ownerBefore, "the owner's view is untouched by a price search");
+
+  // Asking again soon reuses the saved answer instead of paying for a new search.
+  const again = await ask(sess.sue);
+  assert.equal(again.status, 200);
+  assert.equal(again.json.reused, true);
+  assert.equal(again.json.result.at, result.at);
 });
 
 test('editing: only the owner; removing a claimed wish looks the same to the owner', async () => {
-  assert.equal((await call(`/api/items/${ids.mixer}`, { method: 'PATCH', body: { viewer: ids.pop, title: 'Hacked' } })).status, 403);
-  const edit = await call(`/api/items/${ids.mixer}`, { method: 'PATCH', body: { viewer: ids.nana, title: 'Red stand mixer', notes: 'Red please' } });
+  assert.equal((await call(`/api/items/${ids.mixer}`, { method: 'PATCH', as: sess.pop, body: { viewer: ids.nana, title: 'Hacked' } })).status, 403);
+  const edit = await call(`/api/items/${ids.mixer}`, { method: 'PATCH', as: sess.nana, body: { title: 'Red stand mixer', notes: 'Red please' } });
   assert.equal(edit.json.item.title, 'Red stand mixer');
   assert.ok(!('claim' in edit.json.item));
 
   // Unclaimed wish removed: gone for everyone.
-  const gone = await call(`/api/items/${ids.mixer}`, { method: 'DELETE', body: { viewer: ids.nana } });
+  const gone = await call(`/api/items/${ids.mixer}`, { method: 'DELETE', as: sess.nana });
   assert.deepEqual(gone.json, { ok: true });
   // Claimed wish removed: same answer to the owner...
-  const hidden = await call(`/api/items/${ids.slippers}`, { method: 'DELETE', body: { viewer: ids.nana } });
+  const hidden = await call(`/api/items/${ids.slippers}`, { method: 'DELETE', as: sess.nana });
   assert.deepEqual(hidden.json, { ok: true });
-  const nana = (await call(`/api/state?viewer=${ids.nana}`)).json;
+  const nana = (await call('/api/state', { as: sess.nana })).json;
   assert.equal(nana.items.filter((i) => i.personId === ids.nana).length, 0, 'owner no longer sees either wish');
   // ...but the shopper who claimed it is told.
-  const sue = (await call(`/api/state?viewer=${ids.sue}`)).json;
+  const sue = (await call('/api/state', { as: sess.sue })).json;
   const kept = sue.items.find((i) => i.id === ids.slippers);
   assert.equal(kept.removed, true);
   assert.equal(kept.claim.mine, true);
   assert.equal(sue.items.find((i) => i.id === ids.mixer), undefined);
   // Undoing the claim on a removed wish clears it out completely.
-  await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', body: { viewer: ids.sue } });
+  await call(`/api/items/${ids.slippers}/claim`, { method: 'DELETE', as: sess.sue });
   assert.equal(store.item(ids.slippers), null);
 });
 
 test('link preview: reads product data, follows redirects, copes with bot walls', async () => {
-  const good = await call('/api/preview-link', { method: 'POST', body: { url: `${shop}/stand-mixer-5qt/p/12345` } });
+  const preview = (url) => call('/api/preview-link', { method: 'POST', as: sess.nana, body: { url } });
+  const good = await preview(`${shop}/stand-mixer-5qt/p/12345`);
   assert.equal(good.status, 200);
   assert.equal(good.json.title, 'Stand Mixer 5qt & Bowl');
   assert.equal(good.json.price, '$329.99');
@@ -192,28 +323,29 @@ test('link preview: reads product data, follows redirects, copes with bot walls'
   assert.equal(good.json.site, 'Shoply');
   assert.equal(good.json.complete, true);
 
-  const short = await call('/api/preview-link', { method: 'POST', body: { url: `${shop}/short` } });
+  const short = await preview(`${shop}/short`);
   assert.equal(short.json.title, 'Stand Mixer 5qt & Bowl');
   assert.match(short.json.url, /stand-mixer-5qt/);
 
   // A shop that blocks us: mock "search" fallback supplies the name.
-  const wall = await call('/api/preview-link', { method: 'POST', body: { url: `${shop}/wall/cool-blue-kettle` } });
+  const wall = await preview(`${shop}/wall/cool-blue-kettle`);
   assert.equal(wall.json.complete, false);
   assert.equal(wall.json.title, 'Mock Product From Search');
 
-  assert.equal((await call('/api/preview-link', { method: 'POST', body: { url: 'not a link' } })).status, 400);
+  assert.equal((await preview('not a link')).status, 400);
 });
 
 test('photo reading: returns editable fields; rejects non-images', async () => {
-  const read = await call('/api/read-photo', { method: 'POST', body: { image: PNG } });
+  const read = await call('/api/read-photo', { method: 'POST', as: sess.nana, body: { image: PNG } });
   assert.equal(read.json.title, 'Mock Cozy Slippers');
   assert.equal(read.json.price, '$29.99');
   assert.equal(read.json.read, true);
-  assert.equal((await call('/api/read-photo', { method: 'POST', body: { image: 'data:text/html;base64,PGI+' } })).status, 400);
+  assert.equal((await call('/api/read-photo', { method: 'POST', as: sess.nana, body: { image: 'data:text/html;base64,PGI+' } })).status, 400);
 });
 
 test('organizer: passcode, masked own list, price checks, CSV, delete', async () => {
   assert.equal((await call('/api/admin/items')).status, 401);
+  assert.equal((await call('/api/admin/items', { as: sess.nana })).status, 401, 'a family PIN is not the organizer passcode');
   assert.equal((await call('/api/admin/login', { method: 'POST', body: { passcode: 'nope' } })).status, 401);
   const login = await call('/api/admin/login', { method: 'POST', body: { passcode: 'sleighbells' } });
   assert.equal(login.status, 200);
@@ -221,10 +353,11 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   assert.equal((await call('/api/admin/items', { token: `${admin}x` })).status, 401);
 
   // Sue claims Pop's reel. The organizer sees it, unless the organizer *is* Pop.
-  await call(`/api/items/${ids.reel}/claim`, { method: 'POST', body: { viewer: ids.sue } });
+  await call(`/api/items/${ids.reel}/claim`, { method: 'POST', as: sess.sue });
   const all = (await call('/api/admin/items', { token: admin })).json;
   assert.equal(all.rows.find((r) => r.id === ids.reel).claimedBy, 'Aunt Sue');
-  const asPop = await call(`/api/admin/items?viewer=${ids.pop}`, { token: admin });
+  assert.ok(all.people.every((p) => 'hasPin' in p) && !JSON.stringify(all).includes('salt'));
+  const asPop = await call('/api/admin/items', { token: admin, as: sess.pop });
   const reel = asPop.json.rows.find((r) => r.id === ids.reel);
   assert.equal(reel.claimHidden, true);
   assert.ok(!('claimedBy' in reel) && !JSON.stringify(reel).includes('Aunt Sue'), 'organizer never sees claims on their own list');
@@ -233,31 +366,24 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   const job = await call(`/api/admin/items/${ids.reel}/price-check`, { method: 'POST', token: admin, body: { mode: 'auto' } });
   assert.equal(job.status, 202);
   assert.equal(job.json.mode, 'compare');
-  let result;
-  for (let i = 0; i < 40 && !result; i += 1) {
-    const poll = (await call(`/api/admin/jobs/${job.json.jobId}`, { token: admin })).json;
-    if (poll.status === 'done') result = poll.result; else await new Promise((r) => setTimeout(r, 50));
-  }
+  const result = await finished(`/api/admin/jobs/${job.json.jobId}`, { token: admin });
   assert.equal(result.kind, 'compare');
   assert.deepEqual(result.offers.map((o) => o.price), [27.5, 31], 'cheapest first');
   assert.equal(result.alternatives.length, 2);
 
   // A wish with a link: read the price straight off the page.
-  const linked = await call('/api/items', { method: 'POST', body: { personId: ids.sue, source: 'link', title: 'Mixer', url: `${shop}/stand-mixer-5qt/p/12345` } });
+  const linked = await call('/api/items', { method: 'POST', as: sess.sue, body: { source: 'link', title: 'Mixer', url: `${shop}/stand-mixer-5qt/p/12345` } });
   const job2 = await call(`/api/admin/items/${linked.json.item.id}/price-check`, { method: 'POST', token: admin, body: {} });
   assert.equal(job2.json.mode, 'link');
-  let result2;
-  for (let i = 0; i < 40 && !result2; i += 1) {
-    const poll = (await call(`/api/admin/jobs/${job2.json.jobId}`, { token: admin })).json;
-    if (poll.status === 'done') result2 = poll.result; else await new Promise((r) => setTimeout(r, 50));
-  }
+  const result2 = await finished(`/api/admin/jobs/${job2.json.jobId}`, { token: admin });
   assert.equal(result2.found, true);
   assert.equal(result2.method, 'page');
   assert.equal(result2.priceText, '$329.99');
 
   // CSV: every wish, safe against spreadsheet formulas, own claims masked.
-  await call('/api/items', { method: 'POST', body: { personId: ids.sue, source: 'idea', title: '=HYPERLINK("http://evil","x")', notes: 'has, comma and "quotes"' } });
+  await call('/api/items', { method: 'POST', as: sess.sue, body: { source: 'idea', title: '=HYPERLINK("http://evil","x")', notes: 'has, comma and "quotes"' } });
   assert.equal((await call('/api/admin/export.csv')).status, 401);
+  for (let i = 0; i < 40 && !store.item(ids.reel).lastCheck; i += 1) await new Promise((r) => setTimeout(r, 25));
   const csv = await call('/api/admin/export.csv', { token: admin });
   assert.match(csv.headers.get('content-type'), /text\/csv/);
   const lines = csv.text.replace(/^﻿/, '').trim().split('\r\n');
@@ -267,24 +393,27 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   assert.ok(csv.text.includes('"has, comma and ""quotes"""'));
   assert.ok(/Pop,Fishing reel,.*Aunt Sue/.test(csv.text));
   assert.ok(/\$27\.50,Shop A/.test(csv.text), 'latest price found is exported');
-  const csvPop = await call(`/api/admin/export.csv?viewer=${ids.pop}`, { token: admin });
+  const csvPop = await call('/api/admin/export.csv', { token: admin, as: sess.pop });
   assert.ok(/Pop,Fishing reel,.*\(hidden: your own list\)/.test(csvPop.text) && !/Fishing reel,.*Aunt Sue/.test(csvPop.text));
 
   const del = await call(`/api/admin/items/${ids.socks}`, { method: 'DELETE', token: admin });
   assert.equal(del.status, 200);
   assert.equal(store.item(ids.socks), null);
 
-  // Removing a person takes their wishes and releases their claims.
+  // Removing a person takes their wishes, releases their claims and signs them out.
   await call(`/api/admin/people/${ids.sue}`, { method: 'DELETE', token: admin });
   assert.equal(store.person(ids.sue), null);
   assert.equal(store.item(ids.reel).claim, null);
+  assert.equal((await call('/api/state', { as: sess.sue })).json.me, null);
 });
 
-test('persistence: everything is on disk and survives a restart', async () => {
+test('persistence: lists, PINs and signed-in devices survive a restart', async () => {
   await store.save();
   const reopened = new Store(DATA_DIR);
   assert.deepEqual(reopened.data, JSON.parse(JSON.stringify(store.data)));
   assert.ok(reopened.data.items.some((i) => i.id === ids.reel));
+  assert.ok(reopened.data.sessions.some((s) => s.personId === ids.nana), 'Nana stays signed in after a redeploy');
+  assert.ok(reopened.data.people.find((p) => p.id === ids.nana).pin.hash);
   assert.ok(fs.existsSync(path.join(DATA_DIR, 'uploads', reopened.item(ids.reel).imageFile)));
   // A damaged file is set aside and the backup is used.
   fs.writeFileSync(path.join(DATA_DIR, 'wishlist.json'), '{ broken');
