@@ -558,7 +558,7 @@ function adminRows(viewerId) {
       createdAt: item.createdAt,
       removed: own ? undefined : Boolean(item.removedAt) || undefined,
       claimHidden: own || undefined,
-      claimedBy: own ? undefined : item.claim ? names.get(item.claim.by) || 'Someone' : '',
+      claimed: own ? undefined : Boolean(item.claim),
       claimedAt: own ? undefined : item.claim ? item.claim.at : '',
       lastCheck: item.lastCheck || null,
     };
@@ -585,13 +585,13 @@ function csvCell(value) {
 app.get('/api/admin/export.csv', requireAdmin, (req, res) => {
   const viewer = sessionPerson(req);
   const date = (iso) => (iso ? iso.slice(0, 10) : '');
-  const header = ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed by', 'Claimed on', 'Added on', 'Added as', 'Latest price found', 'Found at', 'Found link', 'Price checked on'];
+  const header = ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed', 'Claimed on', 'Added on', 'Added as', 'Latest price found', 'Found at', 'Found link', 'Price checked on'];
   const lines = [header.map(csvCell).join(',')];
   for (const row of adminRows(viewer ? viewer.id : '')) {
     const best = row.lastCheck && row.lastCheck.best;
     lines.push([
       row.person, row.title + (row.removed ? ' (removed by owner)' : ''), row.price, row.url, row.notes,
-      row.claimHidden ? '(hidden: your own list)' : row.claimedBy,
+      row.claimHidden ? '(hidden: your own list)' : row.claimed ? 'yes' : '',
       row.claimHidden ? '' : date(row.claimedAt),
       date(row.createdAt), row.source,
       best ? best.priceText : '', best ? best.retailer : '', best ? best.url : '',

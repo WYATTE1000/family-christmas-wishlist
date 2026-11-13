@@ -769,7 +769,7 @@
 
   function drawAdmin() {
     const { rows, people, priceSearch } = adminData;
-    const claimed = rows.filter((r) => r.claimedBy).length;
+    const claimed = rows.filter((r) => r.claimed).length;
     const meName = me && (people.find((p) => p.id === me) || {}).name;
 
     const bar = el('div', { class: 'admin-bar' },
@@ -785,7 +785,7 @@
       meName ? ` Claims on your own list (${meName}) are hidden here too.` : '',
       priceSearch ? '' : ' Price search across shops is off until ANTHROPIC_API_KEY is set on the server.');
 
-    const head = el('tr', null, ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed by', 'Added', 'Latest price found', 'Price search'].map((h) => el('th', { scope: 'col', text: h })));
+    const head = el('tr', null, ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed', 'Added', 'Latest price found', 'Price search'].map((h) => el('th', { scope: 'col', text: h })));
     const body = el('tbody');
     const sorted = rows.slice().sort((a, b) => a.person.localeCompare(b.person) || a.createdAt.localeCompare(b.createdAt));
     for (const row of sorted) {
@@ -831,7 +831,7 @@
 
     let claimCell;
     if (row.claimHidden) claimCell = el('span', { class: 'badge plain', text: 'Hidden: your list' });
-    else if (row.claimedBy) claimCell = el('div', null, el('span', { class: 'badge', text: row.claimedBy }), el('div', { class: 'muted', text: shortDate(row.claimedAt) }));
+    else if (row.claimed) claimCell = el('div', null, el('span', { class: 'badge', text: row.claimed }), el('div', { class: 'muted', text: shortDate(row.claimedAt) }));
     else claimCell = el('span', { class: 'muted', text: 'Not yet' });
 
     return el('tr', null,
