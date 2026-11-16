@@ -1,7 +1,8 @@
 'use strict';
 
 /*
- * Storage: one JSON file plus a folder of uploaded photos, both inside DATA_DIR.
+ * Storage for one family's tree: one JSON file plus a folder of uploaded photos,
+ * both inside that tree's own folder (see trees.js).
  * A family wishlist is a few hundred records at most, so a file is plenty, and it
  * is easy to read, back up (copy the folder) and move between hosts.
  *
@@ -21,7 +22,7 @@ class Store {
     this.file = path.join(dataDir, 'wishlist.json');
     this.uploads = path.join(dataDir, 'uploads');
     fs.mkdirSync(this.uploads, { recursive: true });
-    this.data = { people: [], items: [], sessions: [] };
+    this.data = { people: [], items: [], sessions: [], tree: null };
     this._queue = Promise.resolve();
     this._load();
   }
@@ -47,6 +48,8 @@ class Store {
       people: Array.isArray(parsed.people) ? parsed.people : [],
       items: Array.isArray(parsed.items) ? parsed.items : [],
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      // Details of the tree this folder belongs to: its name, title, organizer passcode and usage.
+      tree: parsed.tree && typeof parsed.tree === 'object' ? parsed.tree : null,
     };
   }
 

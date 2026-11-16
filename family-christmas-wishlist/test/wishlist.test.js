@@ -20,9 +20,15 @@ process.env.ADMIN_PASSCODE = 'sleighbells';
 process.env.MOCK_AI = '1';
 process.env.ALLOW_PRIVATE_FETCH = '1';
 process.env.FAMILY_NAMES = 'Nana, Pop';
+process.env.DEFAULT_TREE = 'Testfam';
+process.env.HOST_PASSCODE = 'northpole';
+delete process.env.TREE_MONTHLY_LOOKUP_LIMIT;
+delete process.env.TREE_MONTHLY_SEARCH_LIMIT;
 delete process.env.ANTHROPIC_API_KEY;
 
-const { app, store } = require('../server');
+const { app, trees } = require('../server');
+const store = trees.get('Testfam'); // the first family's tree; most tests run against it
+const TREE_DIR = path.join(DATA_DIR, 'trees', 'testfam');
 const { Store } = require('../lib/store');
 const { normalizeUrl, slugTitle, parsePage } = require('../lib/linkPreview');
 const { extractJson } = require('../lib/ai');
@@ -43,13 +49,18 @@ let server;
 let shopServer;
 let admin;
 
-/** `as` is a person's session token (from signing in with their PIN); `token` is the organizer's. */
-async function call(pathname, { method = 'GET', body, token, as } = {}) {
+/**
+ * `as` is a person's session token (from signing in with their PIN); `token` is an
+ * organizer's or the host's pass. Family routes are sent to the `tree` named
+ * (Testfam unless told otherwise); `raw` sends the path exactly as written.
+ */
+async function call(pathname, { method = 'GET', body, token, as, tree = 'Testfam', raw = false } = {}) {
+  if (!raw && pathname.startsWith('/api/') && !pathname.startsWith('/api/host')) pathname = `/api/t/${tree}${pathname.slice(4)}`;
   const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
   if (as) headers['X-Wishlist-Session'] = as;
-  const res = await fetch(base + pathname, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch(base + pathname, { method, headers, redirect: 'manual', body: body ? JSON.stringify(body) : undefined });
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* csv etc. */ }
@@ -204,7 +215,7 @@ test('wishes: idea, link and photo all save; bad input is refused', async () => 
   const photo = await call('/api/items', { method: 'POST', as: sess.pop, body: { personId: ids.nana, source: 'photo', title: 'Fishing reel', image: PNG } });
   assert.equal(photo.status, 201);
   assert.equal(photo.json.item.personId, ids.pop);
-  assert.match(photo.json.item.image, /^\/uploads\/[a-f0-9]+\.png$/);
+  assert.match(photo.json.item.image, /^\/uploads\/testfam\/[a-f0-9]+\.png$/);
   ids.reel = photo.json.item.id;
   const served = await fetch(base + photo.json.item.image);
   assert.equal(served.status, 200);
@@ -409,19 +420,211 @@ test('organizer: passcode, masked own list, price checks, CSV, delete', async ()
   assert.equal((await call('/api/state', { as: sess.sue })).json.me, null);
 });
 
+// ---------------------------------------------------------------- many trees ----
+
+let host;
+const smith = {};
+
+test('trees: only the host creates them, and each gets its own link', async () => {
+  assert.equal((await call('/api/host/trees')).status, 401);
+  assert.equal((await call('/api/host/trees', { token: admin })).status, 401, "a family's organizer pass is not the host pass");
+  assert.equal((await call('/api/host/login', { method: 'POST', body: { passcode: 'sleighbells' } })).status, 401);
+  host = (await call('/api/host/login', { method: 'POST', body: { passcode: 'northpole' } })).json.token;
+  assert.ok(host);
+
+  const before = (await call('/api/host/trees', { token: host })).json;
+  assert.deepEqual(before.trees.map((t) => [t.name, t.isFirst]), [['Testfam', true]]);
+  assert.deepEqual(before.trees[0].limits, { lookups: null, searches: null }, 'the first tree has no monthly cap');
+  assert.deepEqual(before.defaults, { lookups: 150, searches: 40 });
+
+  const create = (body) => call('/api/host/trees', { method: 'POST', token: host, body });
+  assert.equal((await call('/api/host/trees', { method: 'POST', body: { name: 'Smith', passcode: 'candycane' } })).status, 401);
+  for (const bad of ['', 'a', 'Has Space', 'host', 'API', '../etc', 'x.y', '-dash']) assert.equal((await create({ name: bad, passcode: 'candycane' })).status, 400, `name "${bad}"`);
+  assert.equal((await create({ name: 'Smith', passcode: 'abc' })).status, 400, 'passcode too short');
+  const made = await create({ name: 'Smith', passcode: 'candycane' });
+  assert.equal(made.status, 201);
+  assert.equal(made.json.tree.title, 'Smith Christmas Wishlist');
+  assert.deepEqual(made.json.tree.limits, { lookups: 150, searches: 40 });
+  assert.equal((await create({ name: 'smith', passcode: 'candycane' })).status, 409, 'names differ by more than capitals');
+  assert.equal((await create({ name: 'Testfam', passcode: 'candycane' })).status, 409);
+  assert.ok(!JSON.stringify(trees.get('Smith').data).includes('candycane'), 'organizer passcodes are stored hashed');
+
+  // Addresses: each tree is the same page at its own link.
+  const page = async (pathname) => { const r = await fetch(base + pathname, { redirect: 'manual' }); return { status: r.status, location: r.headers.get('location'), type: r.headers.get('content-type') || '' }; };
+  assert.deepEqual([(await page('/')).status, (await page('/')).location], [302, '/Testfam']);
+  for (const ok of ['/Testfam', '/Smith', '/smith', '/SMITH', '/host']) {
+    const r = await page(ok);
+    assert.equal(r.status, 200, ok);
+    assert.match(r.type, /text\/html/);
+  }
+  assert.equal((await page('/Jones')).status, 404);
+  assert.equal((await page('/app.js')).status, 200);
+  const none = await call('/api/state', { tree: 'Jones' });
+  assert.equal(none.status, 404);
+  assert.equal(none.json.code, 'no-tree');
+
+  // Pages left open from before trees still reach the first tree.
+  assert.equal((await call('/api/state', { raw: true })).json.tree.name, 'Testfam');
+});
+
+test('trees: one family can never see or touch another', async () => {
+  const fresh = (await call('/api/state', { tree: 'Smith' })).json;
+  assert.deepEqual(fresh.tree, { name: 'Smith', title: 'Smith Christmas Wishlist' });
+  assert.deepEqual(fresh.people, [], "another family's names are not shown");
+
+  // Being signed in to Testfam means nothing on Smith.
+  assert.equal((await call('/api/state', { tree: 'Smith', as: sess.nana })).json.me, null);
+  assert.equal((await call('/api/items', { tree: 'Smith', method: 'POST', as: sess.nana, body: { title: 'Sneaky' } })).status, 401);
+  assert.equal((await signIn(ids.nana, '1111')).status, 200);
+  assert.equal((await call('/api/login', { tree: 'Smith', method: 'POST', body: { personId: ids.nana, pin: '1111' } })).status, 404, 'Nana does not exist on the Smith tree');
+
+  // Organizer passes are per tree, and so are the passcodes.
+  assert.equal((await call('/api/admin/items', { tree: 'Smith', token: admin })).status, 401, "Testfam's organizer cannot open Smith's view");
+  assert.equal((await call('/api/admin/items', { tree: 'Smith', token: host })).status, 401);
+  assert.equal((await call('/api/admin/login', { tree: 'Smith', method: 'POST', body: { passcode: 'sleighbells' } })).status, 401);
+  smith.admin = (await call('/api/admin/login', { tree: 'Smith', method: 'POST', body: { passcode: 'candycane' } })).json.token;
+  assert.equal((await call('/api/admin/items', { tree: 'Smith', token: smith.admin })).status, 200);
+  assert.equal((await call('/api/admin/items', { token: smith.admin })).status, 401, "Smith's organizer cannot open Testfam's view");
+
+  // The same first name on both trees is two different people.
+  const nana2 = await call('/api/people', { tree: 'Smith', method: 'POST', body: { name: 'Nana', pin: '9999' } });
+  assert.equal(nana2.status, 201);
+  smith.nana = nana2.json.token;
+  smith.bo = (await call('/api/people', { tree: 'Smith', method: 'POST', body: { name: 'Bo', pin: '8888' } })).json.token;
+  assert.equal((await call('/api/state', { as: smith.nana })).json.me, null, "Smith's Nana is not signed in on Testfam");
+
+  const wish = await call('/api/items', { tree: 'Smith', method: 'POST', as: smith.nana, body: { source: 'photo', title: 'Smith family secret', image: PNG } });
+  assert.match(wish.json.item.image, /^\/uploads\/smith\/[a-f0-9]+\.png$/);
+  smith.wish = wish.json.item.id;
+  smith.wish2 = (await call('/api/items', { tree: 'Smith', method: 'POST', as: smith.nana, body: { title: 'Second wish' } })).json.item.id;
+  const file = path.basename(wish.json.item.image);
+  assert.ok(fs.existsSync(path.join(DATA_DIR, 'trees', 'smith', 'uploads', file)));
+  assert.ok(!fs.existsSync(path.join(TREE_DIR, 'uploads', file)));
+  assert.equal((await fetch(`${base}/uploads/smith/${file}`)).status, 200);
+  assert.equal((await fetch(`${base}/uploads/testfam/${file}`)).status, 404);
+  assert.equal((await fetch(`${base}/uploads/smith/..%2F..%2Ftestfam%2Fwishlist.json`)).status, 404);
+
+  // Nothing of Smith's shows up anywhere on Testfam, or the other way round.
+  for (const who of [sess.nana, sess.pop]) assert.ok(!(await call('/api/state', { as: who })).text.includes('Smith family secret'));
+  assert.ok(!(await call('/api/admin/items', { token: admin })).text.includes('Smith family secret'));
+  assert.ok(!(await call('/api/admin/export.csv', { token: admin })).text.includes('Smith family secret'));
+  assert.ok(!(await call('/api/state', { tree: 'Smith', as: smith.bo })).text.includes('Fishing reel'));
+  assert.equal((await call(`/api/items/${smith.wish}/claim`, { method: 'POST', as: sess.pop })).status, 404, 'a Smith wish cannot be claimed from Testfam');
+  assert.equal((await call(`/api/admin/items/${smith.wish}`, { method: 'DELETE', token: admin })).status, 404);
+  assert.equal((await call(`/api/admin/people/${ids.pop}/reset-pin`, { tree: 'Smith', method: 'POST', token: smith.admin })).status, 404);
+  assert.ok(!fs.readFileSync(path.join(TREE_DIR, 'wishlist.json'), 'utf8').includes('Smith family secret'));
+});
+
+test('trees: each has its own monthly allowance, set by the host', async () => {
+  const edit = (body, key = 'smith') => call(`/api/host/trees/${key}`, { method: 'PATCH', token: host, body });
+  assert.equal((await call('/api/host/trees/smith', { method: 'PATCH', body: { title: 'x' } })).status, 401);
+  assert.equal((await edit({ limits: { lookups: -1, searches: 1 } })).status, 400);
+  assert.equal((await edit({ limits: { lookups: 1.5, searches: 1 } })).status, 400);
+  const capped = await edit({ limits: { lookups: 1, searches: 1 }, title: 'The Smiths' });
+  assert.deepEqual(capped.json.tree.limits, { lookups: 1, searches: 1 });
+  assert.equal((await call('/api/state', { tree: 'Smith' })).json.tree.title, 'The Smiths');
+
+  // One photo read allowed, then the tree is told to type it in instead.
+  const read = () => call('/api/read-photo', { tree: 'Smith', method: 'POST', as: smith.nana, body: { image: PNG } });
+  assert.equal((await read()).json.read, true);
+  const over = await read();
+  assert.equal(over.json.read, false);
+  assert.equal(over.json.busy, true);
+
+  // One price search allowed, for organizer and buyers alike.
+  const first = await call(`/api/admin/items/${smith.wish}/price-check`, { tree: 'Smith', method: 'POST', token: smith.admin, body: {} });
+  assert.equal(first.status, 202);
+  await finished(`/api/admin/jobs/${first.json.jobId}`, { tree: 'Smith', token: smith.admin });
+  assert.equal((await call(`/api/admin/jobs/${first.json.jobId}`, { token: admin })).status, 404, "another tree's organizer cannot read the job");
+  const second = await call(`/api/admin/items/${smith.wish2}/price-check`, { tree: 'Smith', method: 'POST', token: smith.admin, body: {} });
+  assert.equal(second.status, 429);
+  assert.match(second.json.error, /used up for the month/);
+  await call(`/api/items/${smith.wish2}/claim`, { tree: 'Smith', method: 'POST', as: smith.bo });
+  assert.equal((await call(`/api/items/${smith.wish2}/price-check`, { tree: 'Smith', method: 'POST', as: smith.bo, body: {} })).status, 429);
+
+  // The host sees counts, never content. Testfam is unaffected by Smith's cap.
+  const list = await call('/api/host/trees', { token: host });
+  const row = list.json.trees.find((t) => t.key === 'smith');
+  assert.deepEqual([row.people, row.wishes, row.usage.lookups, row.usage.searches], [2, 2, 1, 1]);
+  assert.ok(!list.text.includes('Smith family secret') && !list.text.includes('Nana'));
+  assert.equal((await call('/api/read-photo', { method: 'POST', as: sess.nana, body: { image: PNG } })).json.read, true);
+
+  // Lifting the cap (blank = no cap) lets searches run again; a new passcode replaces the old one.
+  assert.deepEqual((await edit({ limits: { lookups: '', searches: null }, passcode: 'gingerbread' })).json.tree.limits, { lookups: null, searches: null });
+  assert.equal((await call(`/api/admin/items/${smith.wish2}/price-check`, { tree: 'Smith', method: 'POST', token: smith.admin, body: {} })).status, 202);
+  assert.equal((await call('/api/admin/login', { tree: 'Smith', method: 'POST', body: { passcode: 'candycane' } })).status, 401);
+  assert.equal((await call('/api/admin/login', { tree: 'Smith', method: 'POST', body: { passcode: 'gingerbread' } })).status, 200);
+});
+
+test('trees: deleting one removes its folder and nothing else', async () => {
+  const del = (key, confirm, token = host) => call(`/api/host/trees/${key}`, { method: 'DELETE', token, body: { confirm } });
+  assert.equal((await del('smith', 'Smith', smith.admin)).status, 401);
+  assert.equal((await del('smith', 'Smyth')).status, 400, 'the name must be typed to confirm');
+  assert.equal((await del('testfam', 'Testfam')).status, 400, 'the first tree cannot be deleted from the host page');
+  const itemsBefore = store.data.items.length;
+  assert.equal((await del('smith', 'Smith')).status, 200);
+  assert.ok(!fs.existsSync(path.join(DATA_DIR, 'trees', 'smith')));
+  assert.equal((await fetch(`${base}/Smith`)).status, 404);
+  assert.equal((await call('/api/state', { tree: 'Smith', as: smith.nana })).status, 404);
+  assert.equal(store.data.items.length, itemsBefore);
+  assert.ok(fs.existsSync(path.join(TREE_DIR, 'wishlist.json')));
+  assert.deepEqual((await call('/api/host/trees', { token: host })).json.trees.map((t) => t.name), ['Testfam']);
+});
+
+test('upgrade: a wishlist from before trees moves into its own tree, intact', () => {
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), 'wishlist-old-'));
+  const before = {
+    people: [{ id: 'p1', name: 'Wyatt', createdAt: '2026-11-11T00:00:00.000Z', pin: { salt: 'aa', hash: 'bb' } }, { id: 'p2', name: 'Samantha', createdAt: '2026-11-11T00:00:00.000Z' }],
+    items: [{ id: 'i1', personId: 'p1', title: 'Keyboard', url: '', price: '$90', notes: '', imageUrl: '', imageFile: 'abc123.png', source: 'photo', createdAt: '2026-11-11T00:00:00.000Z', claim: { by: 'p2', at: '2026-11-12T00:00:00.000Z' } }],
+    sessions: [{ hash: 'feed', personId: 'p1', createdAt: '2026-11-11T00:00:00.000Z' }],
+  };
+  fs.writeFileSync(path.join(old, 'wishlist.json'), JSON.stringify(before));
+  fs.writeFileSync(path.join(old, 'wishlist.json.bak'), JSON.stringify(before));
+  fs.mkdirSync(path.join(old, 'uploads'));
+  fs.writeFileSync(path.join(old, 'uploads', 'abc123.png'), 'png-bytes');
+
+  const script = `
+    const { trees } = require('./server');
+    const s = trees.get('Witkowski');
+    setTimeout(() => console.log(JSON.stringify({ tree: s.data.tree.name, title: s.data.tree.title, people: s.data.people, items: s.data.items, sessions: s.data.sessions, limits: s.data.tree.limits || null, createdAt: s.data.tree.createdAt, all: trees.all().map((t) => t.key) })), 150);
+  `;
+  const env = { ...process.env, DATA_DIR: old, FAMILY_NAMES: '' };
+  delete env.DEFAULT_TREE; // the built-in name for the first tree
+  const start = () => JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' }).trim().split('\n').pop());
+
+  for (const run of ['first start', 'second start']) {
+    const after = start();
+    assert.equal(after.tree, 'Witkowski', run);
+    assert.equal(after.title, 'Family Christmas Wishlist', run);
+    assert.deepEqual(after.people, before.people, `${run}: names and PINs kept`);
+    assert.deepEqual(after.items, before.items, `${run}: wishes and claims kept`);
+    assert.deepEqual(after.sessions, before.sessions, `${run}: signed-in devices kept`);
+    assert.equal(after.limits, null, `${run}: no monthly cap on the first tree`);
+    assert.deepEqual(after.all, ['witkowski'], run);
+    assert.equal(after.createdAt, '2026-11-11T00:00:00.000Z', `${run}: the tree is dated from its oldest name, and the date sticks`);
+  }
+  const dir = path.join(old, 'trees', 'witkowski');
+  assert.equal(fs.readFileSync(path.join(dir, 'uploads', 'abc123.png'), 'utf8'), 'png-bytes', 'photos moved with the list');
+  assert.ok(fs.existsSync(path.join(dir, 'wishlist.json.bak')));
+  assert.ok(!fs.existsSync(path.join(old, 'wishlist.json')) && !fs.existsSync(path.join(old, 'uploads')), 'nothing left in the old place');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(old, 'wishlist.before-trees.json'), 'utf8')), before, 'a safety copy of the old file is kept');
+  fs.rmSync(old, { recursive: true, force: true });
+});
+
 test('persistence: lists, PINs and signed-in devices survive a restart', async () => {
   await store.save();
-  const reopened = new Store(DATA_DIR);
+  const reopened = new Store(TREE_DIR);
   assert.deepEqual(reopened.data, JSON.parse(JSON.stringify(store.data)));
+  assert.equal(reopened.data.tree.name, 'Testfam');
   assert.ok(reopened.data.items.some((i) => i.id === ids.reel));
   assert.ok(reopened.data.sessions.some((s) => s.personId === ids.nana), 'Nana stays signed in after a redeploy');
   assert.ok(reopened.data.people.find((p) => p.id === ids.nana).pin.hash);
-  assert.ok(fs.existsSync(path.join(DATA_DIR, 'uploads', reopened.item(ids.reel).imageFile)));
+  assert.ok(fs.existsSync(path.join(TREE_DIR, 'uploads', reopened.item(ids.reel).imageFile)));
   // A damaged file is set aside and the backup is used.
-  fs.writeFileSync(path.join(DATA_DIR, 'wishlist.json'), '{ broken');
-  const rescued = new Store(DATA_DIR);
+  fs.writeFileSync(path.join(TREE_DIR, 'wishlist.json'), '{ broken');
+  const rescued = new Store(TREE_DIR);
   assert.ok(rescued.data.people.length >= 2);
-  assert.ok(fs.readdirSync(DATA_DIR).some((f) => f.includes('.damaged-')));
+  assert.ok(fs.readdirSync(TREE_DIR).some((f) => f.includes('.damaged-')));
 });
 
 test('safety: private addresses are refused for link fetching', () => {

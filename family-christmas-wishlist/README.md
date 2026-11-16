@@ -16,7 +16,8 @@ doubles up. No email or accounts: each person just picks a 4-digit PIN. It is bu
 | **I'm buying** | Each person's claimed gifts, with the same price search the organizer has. Only the buyer sees it. |
 | **Surprise rule** | You never see claims on your own list. The server doesn't send them to you at all. |
 | **Organizer view** | `your-link/#admin`, behind a passcode. Every wish in one table, CSV export, and a price search per wish. |
-| **Storage** | One JSON file and a folder of photos on disk. Survives reloads, restarts and redeploys. |
+| **Storage** | Each family's tree has its own folder with one JSON file and its photos. Survives reloads, restarts and redeploys. |
+| **Many families** | One site, a separate tree per family at its own link (`/Witkowski`, `/Smith`). Created from the host page at `/host`. |
 
 ## Run it on your computer
 
@@ -67,15 +68,43 @@ It gets an ornament icon and opens like an app.
 
 | Variable | What it does |
 |---|---|
-| `ADMIN_PASSCODE` | Passcode for the organizer view (separate from the family's PINs). If unset, the organizer view stays locked. |
+| `ADMIN_PASSCODE` | Organizer passcode for the first tree (separate from the family's PINs). Other trees get theirs on the host page. |
+| `HOST_PASSCODE` | Passcode for the host page at `/host`. Falls back to `ADMIN_PASSCODE` if unset. |
+| `DEFAULT_TREE` | Name and link of the first tree. Default `Witkowski`. The bare site address opens it. |
+| `TREE_MONTHLY_LOOKUP_LIMIT`, `TREE_MONTHLY_SEARCH_LIMIT` | Monthly Claude allowance a new tree starts with. Defaults 150 and 40. Editable per tree on the host page. |
 | `ANTHROPIC_API_KEY` | Enables photo reading and price search. Get one at [platform.claude.com](https://platform.claude.com). |
 | `FAMILY_NAMES` | Comma-separated names to pre-load on the first screen. |
-| `DATA_DIR` | Where `wishlist.json` and `uploads/` live. Default `./data` (`/data` in Docker). |
+| `DATA_DIR` | Where every tree's folder lives (`trees/<name>/wishlist.json` and `uploads/`). Default `./data` (`/data` in Docker). |
 | `ANTHROPIC_MODEL` | Default `claude-sonnet-5-5`. |
 | `ANTHROPIC_WORKSPACE_ID` | Only needed if the API key was created without choosing a workspace. |
 | `AI_DAILY_LIMIT` | Daily cap on photo and link lookups by the family. Default 300. |
 | `PRICE_SEARCH_DAILY_LIMIT` | Daily cap on price searches started by gift buyers. Default 40. `0` keeps price search organizer-only. |
 | `SHOPPING_COUNTRY` | Two-letter country for price searches. Default `US`. |
+
+## More than one family
+
+One deployment can hold a separate tree for each family.
+
+- **Links.** Each tree is the same page at its own address: `yoursite/Witkowski`,
+  `yoursite/Smith`. Capitals don't matter. The bare address opens the first tree.
+- **Host page.** Open `yoursite/host` and enter `HOST_PASSCODE`. Type a family
+  name and an organizer passcode to create a tree, then send that family their
+  link and passcode. You can edit a tree's title, passcode and monthly allowance,
+  or delete it (you have to type its name).
+- **Separation.** Every tree has its own folder, names, PINs, sign-ins, photos
+  and organizer passcode. A sign-in or organizer pass from one tree is refused on
+  every other. The host page shows counts and usage, never what anyone wished for.
+- **Allowances.** Photo reading and price searches run on your Anthropic key, so
+  each new tree gets a monthly allowance (150 lookups, 40 price searches). When
+  it runs out, that family types names in by hand until the 1st. Your first tree
+  has no monthly cap unless you set one.
+- **Upgrading.** The first start after upgrading moves the existing
+  `wishlist.json` and `uploads/` into `trees/<DEFAULT_TREE>/` and leaves a copy
+  as `wishlist.before-trees.json`. Names, PINs, wishes, claims and signed-in
+  devices all carry over.
+
+Tree names are plain and guessable on purpose. Someone who guesses a link sees
+that family's first names on the tree; everything else is behind the PINs.
 
 ## How the clever parts work
 
@@ -130,14 +159,15 @@ Web search must be enabled for your organization in the Claude Console
   (`AI_DAILY_LIMIT`) so a stray link can't run up the Claude bill. Price searches
   by gift buyers have their own cap (`PRICE_SEARCH_DAILY_LIMIT`), and a result is
   reused for six hours instead of searching again.
-- **Backups.** Copy the data folder. `wishlist.json` is plain, readable JSON, and
+- **Backups.** Copy the data folder; each tree is one subfolder of `trees/`. `wishlist.json` is plain, readable JSON, and
   the previous version is kept beside it as `wishlist.json.bak`.
 
 ## Project layout
 
 ```
 server.js            routes: lists, claims, link + photo helpers, organizer
-lib/store.js         JSON-file storage with atomic writes and a backup copy
+lib/trees.js         one folder per family: create, open, delete, upgrade old data
+lib/store.js         one tree's JSON-file storage with atomic writes and a backup copy
 lib/safeFetch.js     fetches pasted links safely (public websites only)
 lib/linkPreview.js   reads title, picture and price out of a product page
 lib/ai.js            the Claude calls: photo reading, link lookup, price search

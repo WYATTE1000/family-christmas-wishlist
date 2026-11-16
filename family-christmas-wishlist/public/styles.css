@@ -864,3 +864,11 @@ body[data-screen="pick"] #app { flex: 1 0 auto; width: 100%; display: flex; flex
   .bulb, .tree-star { animation: none; }
   .present { transition: none; }
 }
+
+/* ---- host page ---------------------------------------------------------------- */
+
+.host-form { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); align-items: start; margin-top: 4px; }
+.host-form-end { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; }
+.host-preview { margin-top: 6px; font-size: 0.95rem; overflow-wrap: anywhere; }
+table.items td .link-button { padding: 4px 0; min-height: 36px; font-size: 0.92rem; color: var(--ink-soft); }
+.sheet .field .optional { font-size: 0.95rem; }

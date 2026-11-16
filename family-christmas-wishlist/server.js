@@ -8,33 +8,61 @@ const util = require('util');
 loadDotEnv(path.join(__dirname, '.env'));
 
 const express = require('express');
-const { Store, newId } = require('./lib/store');
+const { newId } = require('./lib/store');
+const { Trees, checkTreeName } = require('./lib/trees');
 const { previewLink, normalizeUrl, slugTitle } = require('./lib/linkPreview');
 const ai = require('./lib/ai');
 
 // ------------------------------------------------------------ settings --------
 
 const PORT = Number(process.env.PORT) || 3000;
-// Where wishes and photos live. On a host, point this at a persistent disk or volume.
+// Where every family's wishes and photos live. On a host, point this at a persistent disk or volume.
 const DATA_DIR = path.resolve(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data'));
+// The first tree: the family this site started with. The bare site address opens it.
+const DEFAULT_TREE = checkTreeName(process.env.DEFAULT_TREE || '') ? 'Witkowski' : process.env.DEFAULT_TREE;
+const DEFAULT_KEY = DEFAULT_TREE.toLowerCase();
+// Organizer passcode for the first tree (other trees get theirs on the host page).
 const ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || '').trim();
+// Passcode for the host page, where trees are created. Falls back to ADMIN_PASSCODE.
+const HOST_PASSCODE = (process.env.HOST_PASSCODE || '').trim() || ADMIN_PASSCODE;
 const AI_DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT) || 300;
 const AI_LINK_FALLBACK = process.env.AI_LINK_FALLBACK !== '0';
+// Monthly Claude allowance given to each new tree. Editable per tree on the host page.
+const TREE_LOOKUP_LIMIT = envNumber('TREE_MONTHLY_LOOKUP_LIMIT', 450);
+const TREE_SEARCH_LIMIT = envNumber('TREE_MONTHLY_SEARCH_LIMIT', 70);
+const DEFAULT_TITLE = 'Family Christmas Wishlist';
+const MAX_TREES = 200;
 const MAX_PEOPLE = 200;
 const MAX_ITEMS_PER_PERSON = 150;
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 
-let store;
+let trees;
 try {
-  store = new Store(DATA_DIR);
+  fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(path.join(DATA_DIR, '.write-test'), 'ok');
   fs.unlinkSync(path.join(DATA_DIR, '.write-test'));
+  trees = new Trees(DATA_DIR);
+  if (trees.adoptLegacy(DATA_DIR, DEFAULT_TREE)) console.log(`Moved the existing wishlist into its own tree: /${DEFAULT_TREE}`);
+  openFirstTree();
 } catch (err) {
   console.error(`Cannot use the data folder ${DATA_DIR}: ${err.message}`);
   console.error('Set DATA_DIR to a folder this app can write to (on a host: the mount path of your persistent disk).');
   process.exit(1);
 }
-seedNames(process.env.FAMILY_NAMES);
+
+/** Makes sure the first tree exists and is labelled, and adds any FAMILY_NAMES to it. */
+function openFirstTree() {
+  let store = trees.get(DEFAULT_TREE);
+  let changed = false;
+  if (!store) {
+    store = trees.create({ name: DEFAULT_TREE, title: DEFAULT_TITLE });
+    changed = true;
+  }
+  if (store.unlabelled) { store.unlabelled = false; changed = true; } // write the label down so it sticks
+  if (store.data.tree.name !== DEFAULT_TREE) { store.data.tree.name = DEFAULT_TREE; changed = true; }
+  if (seedNames(store, process.env.FAMILY_NAMES)) changed = true;
+  if (changed) store.save().catch((err) => console.error('Could not save the first tree:', err));
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -72,15 +100,21 @@ function loadDotEnv(file) {
   }
 }
 
-function seedNames(list) {
+function envNumber(name, fallback) {
+  const value = Number(process.env[name]);
+  return process.env[name] && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/** Adds names to a tree's first screen. Returns true if anything was added (the caller saves). */
+function seedNames(store, list) {
   const names = String(list || '').split(',').map((n) => clean(n, 40)).filter(Boolean);
   let added = false;
   for (const name of names) {
-    if (store.data.people.some((p) => p.name.toLowerCase() === name.toLowerCase())) continue;
+    if (nameTaken(store, name)) continue;
     store.data.people.push({ id: newId(), name, createdAt: new Date().toISOString() });
     added = true;
   }
-  if (added) store.save().catch((err) => console.error('Could not save seeded names:', err));
+  return added;
 }
 
 /** Trim, collapse whitespace, drop control characters, cap the length. */
@@ -163,7 +197,34 @@ function remoteImage(value) {
   } catch { return ''; }
 }
 
+// ------------------------------------------------- each tree's Claude allowance --
+
+/*
+ * Photo reading and price searches are billed to the host's Anthropic account, so
+ * each tree has a monthly allowance: `lookups` (photos read, and links identified
+ * by web search) and `searches` (price checks). A limit of null means no cap.
+ * The count starts again on the first of each month.
+ */
+function usageOf(store) {
+  const month = new Date().toISOString().slice(0, 7);
+  const tree = store.data.tree;
+  if (!tree.usage || tree.usage.month !== month) tree.usage = { month, lookups: 0, searches: 0 };
+  return tree.usage;
+}
+
+function withinAllowance(store, kind) {
+  const cap = (store.data.tree.limits || {})[kind];
+  return cap == null || usageOf(store)[kind] < cap;
+}
+
+function countUse(store, kind) {
+  usageOf(store)[kind] += 1;
+  store.save().catch((err) => console.error('Could not save usage:', err));
+}
+
 // ------------------------------------------------- what each viewer sees -------
+
+const imagePath = (store, item) => (item.imageFile ? `/uploads/${store.key}/${item.imageFile}` : item.imageUrl || '');
 
 /*
  * THE SURPRISE RULE. Claim information for an item is only ever sent to someone
@@ -172,7 +233,7 @@ function remoteImage(value) {
  * session (name + PIN), never from anything the browser merely claims.
  * Nothing else about an item changes when it is claimed: no timestamp, no order.
  */
-function itemFor(item, viewerId) {
+function itemFor(store, item, viewerId) {
   const out = {
     id: item.id,
     personId: item.personId,
@@ -180,7 +241,7 @@ function itemFor(item, viewerId) {
     url: item.url || '',
     price: item.price || '',
     notes: item.notes || '',
-    image: item.imageFile ? `/uploads/${item.imageFile}` : item.imageUrl || '',
+    image: imagePath(store, item),
     source: item.source,
     createdAt: item.createdAt,
   };
@@ -197,18 +258,19 @@ function itemFor(item, viewerId) {
 
 const publicPerson = (p) => ({ id: p.id, name: p.name, hasPin: Boolean(p.pin) });
 
-function stateFor(viewer) {
+function stateFor(store, viewer) {
+  const tree = { name: store.data.tree.name, title: store.data.tree.title || DEFAULT_TITLE };
   const people = store.data.people.map(publicPerson);
   const features = { photoReading: ai.available(), priceSearch: ai.available() };
   // Until someone signs in they get the names for the first screen and nothing else.
-  if (!viewer) return { me: null, people, items: [], features };
+  if (!viewer) return { tree, me: null, people, items: [], features };
   const id = viewer.id;
   const items = store.data.items
     // A wish its owner removed disappears for everyone, except that whoever already
     // claimed it (and the other shoppers) still see it, marked as removed.
     .filter((item) => !item.removedAt || (id !== item.personId && item.claim))
-    .map((item) => itemFor(item, id));
-  return { me: { id, name: viewer.name }, people, items, features };
+    .map((item) => itemFor(store, item, id));
+  return { tree, me: { id, name: viewer.name }, people, items, features };
 }
 
 // ---------------------------------------------------- signing in with a PIN ----
@@ -218,6 +280,9 @@ function stateFor(viewer) {
  * tap it. A correct PIN earns the device a long random session token, which it
  * keeps and sends with every request. The server stores only a salted hash of
  * the PIN and a hash of each token, so the data file gives neither away.
+ *
+ * Sessions are kept per tree, so being signed in to one family's tree means
+ * nothing on another's.
  *
  * Four digits is only 10,000 combinations, so a name locks for a while after a
  * few wrong tries. A forgotten PIN is cleared from the organizer view.
@@ -229,20 +294,27 @@ const PIN_LOCK_MS = 15 * 60 * 1000;
 const MAX_SESSIONS_PER_PERSON = 12;
 const pinFails = new Map(); // personId -> { count, until }
 
-async function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
-  const hash = (await scrypt(String(pin), salt, 32)).toString('hex');
+/** Salted, slow, one-way scramble. Used for PINs and for organizer passcodes. */
+async function hashSecret(secret, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = (await scrypt(String(secret), salt, 32)).toString('hex');
   return { salt, hash };
 }
 
-async function pinMatches(person, pin) {
-  const given = Buffer.from((await hashPin(pin, person.pin.salt)).hash, 'hex');
-  const saved = Buffer.from(person.pin.hash, 'hex');
-  return given.length === saved.length && crypto.timingSafeEqual(given, saved);
+async function secretMatches(saved, given) {
+  const a = Buffer.from((await hashSecret(given, saved.salt)).hash, 'hex');
+  const b = Buffer.from(saved.hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function sameText(a, b) {
+  const digest = (text) => crypto.createHash('sha256').update(String(text)).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
 }
 
 const tokenHash = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
 
 function sessionPerson(req) {
+  const { store } = req;
   const token = req.get('x-wishlist-session');
   if (!token || token.length > 200) return null;
   const hash = tokenHash(token);
@@ -251,7 +323,7 @@ function sessionPerson(req) {
 }
 
 /** Signs a device in. The caller saves the store. */
-function openSession(person) {
+function openSession(store, person) {
   const token = crypto.randomBytes(32).toString('hex');
   const theirs = store.data.sessions.filter((s) => s.personId === person.id);
   if (theirs.length >= MAX_SESSIONS_PER_PERSON) store.data.sessions = store.data.sessions.filter((s) => s !== theirs[0]);
@@ -259,7 +331,7 @@ function openSession(person) {
   return token;
 }
 
-function endSessions(personId) {
+function endSessions(store, personId) {
   store.data.sessions = store.data.sessions.filter((s) => s.personId !== personId);
   pinFails.delete(personId);
 }
@@ -271,36 +343,83 @@ function requirePerson(req, res, next) {
   next();
 }
 
-const nameTaken = (name) => store.data.people.some((p) => p.name.toLowerCase() === name.toLowerCase());
+function nameTaken(store, name) {
+  return store.data.people.some((p) => p.name.toLowerCase() === name.toLowerCase());
+}
 
-// --------------------------------------------------------------- routes --------
+// ----------------------------------------------- organizer and host passes -----
 
-app.get('/healthz', (req, res) => res.json({ ok: true }));
+/*
+ * Entering an organizer passcode (or the host passcode) earns a pass that lasts
+ * 12 hours. Each pass is stamped with what it opens ("tree:smith" or "host"), so
+ * one family's organizer pass is refused on every other tree.
+ */
+const tokenSecret = crypto.randomBytes(32);
+const TOKEN_HOURS = 12;
 
-app.get('/api/state', (req, res) => {
+function signToken(scope) {
+  const expires = String(Date.now() + TOKEN_HOURS * 3600 * 1000);
+  const mac = crypto.createHmac('sha256', tokenSecret).update(`${expires}.${scope}`).digest('base64url');
+  return `${expires}.${mac}`;
+}
+
+function validToken(token, scope) {
+  const [expires, mac] = String(token || '').split('.');
+  if (!expires || !mac || Number(expires) < Date.now()) return false;
+  const expected = crypto.createHmac('sha256', tokenSecret).update(`${expires}.${scope}`).digest();
+  const given = Buffer.from(mac, 'base64url');
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+const bearer = (req) => {
+  const header = String(req.headers.authorization || '');
+  return header.startsWith('Bearer ') ? header.slice(7) : '';
+};
+
+function requireAdmin(req, res, next) {
+  if (validToken(bearer(req), `tree:${req.store.key}`)) return next();
+  fail(res, 401, 'Enter the organizer passcode again.');
+}
+
+function requireHost(req, res, next) {
+  if (validToken(bearer(req), 'host')) return next();
+  fail(res, 401, 'Enter the host passcode again.');
+}
+
+// ============================================================================
+// One family's tree. Everything in this router works on `req.store`, the data
+// of the tree named in the address, and can reach nothing else.
+// ============================================================================
+
+const tree = express.Router();
+
+tree.get('/state', (req, res) => {
+  const { store } = req;
   res.setHeader('Cache-Control', 'no-store');
-  res.json(stateFor(sessionPerson(req)));
+  res.json(stateFor(store, sessionPerson(req)));
 });
 
 /** "Add my name": a new name and its PIN in one step. */
-app.post('/api/people', smallJson, limitWrites, wrap(async (req, res) => {
+tree.post('/people', smallJson, limitWrites, wrap(async (req, res) => {
+  const { store } = req;
   const name = clean(req.body.name, 40);
   const pin = String(req.body.pin || '');
   if (!name) return fail(res, 400, 'Type a name first.');
   if (!PIN_RULE.test(pin)) return fail(res, 400, 'Choose a PIN of 4 numbers.');
-  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
+  if (nameTaken(store, name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
   if (store.data.people.length >= MAX_PEOPLE) return fail(res, 400, 'The name list is full. Ask the organizer to tidy it up.');
-  const hashed = await hashPin(pin);
-  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
+  const hashed = await hashSecret(pin);
+  if (nameTaken(store, name)) return fail(res, 409, 'That name is already on the list. Close this and tap it instead.');
   const person = { id: newId(), name, createdAt: new Date().toISOString(), pin: hashed };
   store.data.people.push(person);
-  const token = openSession(person);
+  const token = openSession(store, person);
   await store.save();
   res.status(201).json({ person: { id: person.id, name: person.name }, token });
 }));
 
 /** Tap a name, then either choose its PIN (first visit, `create`) or enter it. */
-app.post('/api/login', smallJson, wrap(async (req, res) => {
+tree.post('/login', smallJson, wrap(async (req, res) => {
+  const { store } = req;
   if (!signInLimit(req.ip)) return fail(res, 429, 'Too many tries from this device. Wait 15 minutes and try again.');
   const person = store.person(req.body.personId);
   const pin = String(req.body.pin || '');
@@ -312,7 +431,7 @@ app.post('/api/login', smallJson, wrap(async (req, res) => {
     // No PIN yet (new name, or the organizer reset it). Only an explicit "choose"
     // sets one, so an old PIN typed after a reset can't quietly become the new PIN.
     if (!create) return fail(res, 409, 'This name needs a new PIN. Choose one now.', 'choose-pin');
-    const hashed = await hashPin(pin);
+    const hashed = await hashSecret(pin);
     if (person.pin) return fail(res, 409, 'This name already has a PIN. Enter it, or ask the organizer to reset it.', 'has-pin');
     person.pin = hashed;
   } else {
@@ -324,7 +443,7 @@ app.post('/api/login', smallJson, wrap(async (req, res) => {
       const minutes = Math.max(1, Math.ceil((lock.until - now) / 60000));
       return fail(res, 429, `Too many wrong tries. This name is locked for ${minutes} more ${minutes === 1 ? 'minute' : 'minutes'}. The organizer can reset the PIN.`);
     }
-    if (!(await pinMatches(person, pin))) {
+    if (!(await secretMatches(person.pin, pin))) {
       const count = (lock ? lock.count : 0) + 1;
       if (count >= PIN_TRIES) {
         pinFails.set(person.id, { count: 0, until: now + PIN_LOCK_MS });
@@ -336,12 +455,13 @@ app.post('/api/login', smallJson, wrap(async (req, res) => {
     }
     pinFails.delete(person.id);
   }
-  const token = openSession(person);
+  const token = openSession(store, person);
   await store.save();
   res.json({ person: { id: person.id, name: person.name }, token });
 }));
 
-app.post('/api/logout', wrap(async (req, res) => {
+tree.post('/logout', wrap(async (req, res) => {
+  const { store } = req;
   const token = req.get('x-wishlist-session');
   if (token) {
     const hash = tokenHash(token);
@@ -365,7 +485,8 @@ function readItemFields(body) {
   return fields;
 }
 
-app.post('/api/items', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.post('/items', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const person = req.person;
   const fields = readItemFields(req.body);
   if (!fields.title) return fail(res, 400, 'Give this wish a name so everyone knows what it is.');
@@ -395,18 +516,19 @@ app.post('/api/items', photoJson, limitWrites, requirePerson, wrap(async (req, r
   }
   store.data.items.push(item);
   await store.save();
-  res.status(201).json({ item: itemFor(item, person.id) });
+  res.status(201).json({ item: itemFor(store, item, person.id) });
 }));
 
 /** Owners edit their own wishes; the owner is whoever is signed in. */
 function ownedItem(req, res) {
-  const item = store.item(req.params.id);
+  const item = req.store.item(req.params.id);
   if (!item || item.removedAt) { fail(res, 404, 'That wish is no longer on the list.'); return null; }
   if (req.person.id !== item.personId) { fail(res, 403, 'Only the person whose list this is can change it.'); return null; }
   return item;
 }
 
-app.patch('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.patch('/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const item = ownedItem(req, res);
   if (!item) return;
   const fields = readItemFields(req.body);
@@ -414,10 +536,11 @@ app.patch('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (r
   if (fields.urlInvalid) return fail(res, 400, "That link doesn't look like a web address. Fix it or clear it.");
   for (const key of ['title', 'price', 'notes', 'url']) if (key in fields) item[key] = fields[key];
   await store.save();
-  res.json({ item: itemFor(item, item.personId) });
+  res.json({ item: itemFor(store, item, item.personId) });
 }));
 
-app.delete('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.delete('/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const item = ownedItem(req, res);
   if (!item) return;
   if (item.claim) {
@@ -432,7 +555,8 @@ app.delete('/api/items/:id', smallJson, limitWrites, requirePerson, wrap(async (
   res.json({ ok: true });
 }));
 
-app.post('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.post('/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const item = store.item(req.params.id);
   const viewer = req.person;
   if (!item || item.removedAt) return fail(res, 404, 'That wish is no longer on the list.');
@@ -442,10 +566,11 @@ app.post('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(asy
     item.claim = { by: viewer.id, at: new Date().toISOString() };
     await store.save();
   }
-  res.json({ item: itemFor(item, viewer.id) });
+  res.json({ item: itemFor(store, item, viewer.id) });
 }));
 
-app.delete('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.delete('/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const item = store.item(req.params.id);
   const viewer = req.person;
   if (!item) return fail(res, 404, 'That wish is no longer on the list.');
@@ -462,12 +587,13 @@ app.delete('/api/items/:id/claim', smallJson, limitWrites, requirePerson, wrap(a
     }
     await store.save();
   }
-  res.json({ item: itemFor(item, viewer.id) });
+  res.json({ item: itemFor(store, item, viewer.id) });
 }));
 
 // ------------------------------------------------ link and photo helpers -------
 
-app.post('/api/preview-link', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.post('/preview-link', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const url = normalizeUrl(clean(req.body.url, 4000));
   if (!url) return fail(res, 400, "That doesn't look like a link. It should start with https://");
   let page;
@@ -480,7 +606,8 @@ app.post('/api/preview-link', smallJson, limitWrites, requirePerson, wrap(async 
   const out = { url, title: page.title, image: page.image, price: page.price, site: page.site, complete: Boolean(page.title) };
   // Keep the address the person pasted unless the shop redirected a short link (a.co, amzn.to...).
   if (page.title && page.url && page.url !== url && new URL(url).pathname.length <= 16) out.url = page.url;
-  if (!out.title && AI_LINK_FALLBACK && ai.available() && aiAllowed(req)) {
+  if (!out.title && AI_LINK_FALLBACK && ai.available() && withinAllowance(store, 'lookups') && aiAllowed(req)) {
+    countUse(store, 'lookups');
     try {
       const found = await ai.lookupLink(out.url);
       if (found.title) { out.title = found.title; out.price = out.price || found.price; }
@@ -490,12 +617,14 @@ app.post('/api/preview-link', smallJson, limitWrites, requirePerson, wrap(async 
   res.json(out);
 }));
 
-app.post('/api/read-photo', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.post('/read-photo', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
+  const { store } = req;
   const image = decodeImage(req.body.image);
   if (!image) return fail(res, 400, "That photo couldn't be read. Try a different photo or a screenshot.");
   const empty = { title: '', price: '', url: '', notes: '', confident: false, read: false };
   if (!ai.available()) return res.json(empty);
-  if (!aiAllowed(req)) return res.json({ ...empty, busy: true });
+  if (!withinAllowance(store, 'lookups') || !aiAllowed(req)) return res.json({ ...empty, busy: true });
+  countUse(store, 'lookups');
   try {
     const result = await ai.readPhoto(image.buffer.toString('base64'), image.mediaType);
     res.json({ ...result, url: result.url ? normalizeUrl(result.url) : '', read: Boolean(result.title) });
@@ -505,41 +634,28 @@ app.post('/api/read-photo', photoJson, limitWrites, requirePerson, wrap(async (r
   }
 }));
 
-// ---------------------------------------------------------------- admin --------
+// ------------------------------------------------------- organizer view --------
 
-const tokenSecret = crypto.randomBytes(32);
-const TOKEN_HOURS = 12;
-
-function signToken() {
-  const expires = String(Date.now() + TOKEN_HOURS * 3600 * 1000);
-  const mac = crypto.createHmac('sha256', tokenSecret).update(expires).digest('base64url');
-  return `${expires}.${mac}`;
-}
-
-function validToken(token) {
-  const [expires, mac] = String(token || '').split('.');
-  if (!expires || !mac || Number(expires) < Date.now()) return false;
-  const expected = crypto.createHmac('sha256', tokenSecret).update(expires).digest();
-  const given = Buffer.from(mac, 'base64url');
-  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
-}
-
-function requireAdmin(req, res, next) {
-  const header = String(req.headers.authorization || '');
-  if (header.startsWith('Bearer ') && validToken(header.slice(7))) return next();
-  fail(res, 401, 'Enter the organizer passcode again.');
-}
-
-app.post('/api/admin/login', smallJson, (req, res) => {
-  if (!ADMIN_PASSCODE) return fail(res, 503, 'No organizer passcode is set on the server yet. Set ADMIN_PASSCODE and restart.');
-  if (!loginLimit(req.ip)) return fail(res, 429, 'Too many tries. Wait 15 minutes and try again.');
-  const digest = (text) => crypto.createHash('sha256').update(String(text)).digest();
-  if (!crypto.timingSafeEqual(digest(req.body.passcode || ''), digest(ADMIN_PASSCODE))) return fail(res, 401, "That passcode isn't right.");
-  res.json({ token: signToken(), hours: TOKEN_HOURS });
-});
+tree.post('/admin/login', smallJson, wrap(async (req, res) => {
+  const { store } = req;
+  if (!loginLimit(`${req.ip} ${store.key}`)) return fail(res, 429, 'Too many tries. Wait 15 minutes and try again.');
+  const given = String(req.body.passcode || '');
+  const saved = store.data.tree.organizer;
+  let ok;
+  if (saved) {
+    ok = await secretMatches(saved, given);
+  } else if (store.key === DEFAULT_KEY && ADMIN_PASSCODE) {
+    // The first tree keeps using ADMIN_PASSCODE until its own passcode is set on the host page.
+    ok = sameText(given, ADMIN_PASSCODE);
+  } else {
+    return fail(res, 503, 'No organizer passcode has been set for this tree yet.');
+  }
+  if (!ok) return fail(res, 401, "That passcode isn't right.");
+  res.json({ token: signToken(`tree:${store.key}`), hours: TOKEN_HOURS });
+}));
 
 /** Rows for the organizer. The organizer is family too, so claims on their own list stay hidden. */
-function adminRows(viewerId) {
+function adminRows(store, viewerId) {
   const names = new Map(store.data.people.map((p) => [p.id, p.name]));
   // A wish the organizer removed from their own list stays out of their sight too.
   const visible = store.data.items.filter((item) => !(viewerId && viewerId === item.personId && item.removedAt));
@@ -553,7 +669,7 @@ function adminRows(viewerId) {
       url: item.url || '',
       price: item.price || '',
       notes: item.notes || '',
-      image: item.imageFile ? `/uploads/${item.imageFile}` : item.imageUrl || '',
+      image: imagePath(store, item),
       source: item.source,
       createdAt: item.createdAt,
       removed: own ? undefined : Boolean(item.removedAt) || undefined,
@@ -565,11 +681,12 @@ function adminRows(viewerId) {
   });
 }
 
-app.get('/api/admin/items', requireAdmin, (req, res) => {
+tree.get('/admin/items', requireAdmin, (req, res) => {
+  const { store } = req;
   res.setHeader('Cache-Control', 'no-store');
   const viewer = sessionPerson(req);
   res.json({
-    rows: adminRows(viewer ? viewer.id : ''),
+    rows: adminRows(store, viewer ? viewer.id : ''),
     people: store.data.people.map(publicPerson),
     priceSearch: ai.available(),
   });
@@ -582,12 +699,13 @@ function csvCell(value) {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-app.get('/api/admin/export.csv', requireAdmin, (req, res) => {
+tree.get('/admin/export.csv', requireAdmin, (req, res) => {
+  const { store } = req;
   const viewer = sessionPerson(req);
   const date = (iso) => (iso ? iso.slice(0, 10) : '');
   const header = ['Person', 'Item', 'Listed price', 'Link', 'Notes', 'Claimed', 'Claimed on', 'Added on', 'Added as', 'Latest price found', 'Found at', 'Found link', 'Price checked on'];
   const lines = [header.map(csvCell).join(',')];
-  for (const row of adminRows(viewer ? viewer.id : '')) {
+  for (const row of adminRows(store, viewer ? viewer.id : '')) {
     const best = row.lastCheck && row.lastCheck.best;
     lines.push([
       row.person, row.title + (row.removed ? ' (removed by owner)' : ''), row.price, row.url, row.notes,
@@ -599,12 +717,13 @@ app.get('/api/admin/export.csv', requireAdmin, (req, res) => {
     ].map(csvCell).join(','));
   }
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="christmas-wishlist-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.setHeader('Content-Disposition', `attachment; filename="${store.key}-christmas-wishlist-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.setHeader('Cache-Control', 'no-store');
   res.send(`﻿${lines.join('\r\n')}\r\n`);
 });
 
-app.delete('/api/admin/items/:id', requireAdmin, wrap(async (req, res) => {
+tree.delete('/admin/items/:id', requireAdmin, wrap(async (req, res) => {
+  const { store } = req;
   const item = store.item(req.params.id);
   if (!item) return fail(res, 404, 'That wish is already gone.');
   store.data.items = store.data.items.filter((i) => i.id !== item.id);
@@ -614,10 +733,11 @@ app.delete('/api/admin/items/:id', requireAdmin, wrap(async (req, res) => {
 }));
 
 /** The organizer adds a name ahead of time; its owner picks the PIN on their first visit. */
-app.post('/api/admin/people', smallJson, requireAdmin, wrap(async (req, res) => {
+tree.post('/admin/people', smallJson, requireAdmin, wrap(async (req, res) => {
+  const { store } = req;
   const name = clean(req.body.name, 40);
   if (!name) return fail(res, 400, 'Type a name first.');
-  if (nameTaken(name)) return fail(res, 409, 'That name is already on the list.');
+  if (nameTaken(store, name)) return fail(res, 409, 'That name is already on the list.');
   if (store.data.people.length >= MAX_PEOPLE) return fail(res, 400, 'The name list is full. Remove a name first.');
   const person = { id: newId(), name, createdAt: new Date().toISOString() };
   store.data.people.push(person);
@@ -626,23 +746,25 @@ app.post('/api/admin/people', smallJson, requireAdmin, wrap(async (req, res) => 
 }));
 
 /** Forgotten PIN: clear it, sign that person out everywhere, and lift any lock. They choose a new PIN next visit. */
-app.post('/api/admin/people/:id/reset-pin', requireAdmin, wrap(async (req, res) => {
+tree.post('/admin/people/:id/reset-pin', requireAdmin, wrap(async (req, res) => {
+  const { store } = req;
   const person = store.person(req.params.id);
   if (!person) return fail(res, 404, 'That name is already gone.');
   delete person.pin;
-  endSessions(person.id);
+  endSessions(store, person.id);
   await store.save();
   res.json({ person: publicPerson(person) });
 }));
 
-app.delete('/api/admin/people/:id', requireAdmin, wrap(async (req, res) => {
+tree.delete('/admin/people/:id', requireAdmin, wrap(async (req, res) => {
+  const { store } = req;
   const person = store.person(req.params.id);
   if (!person) return fail(res, 404, 'That name is already gone.');
   const theirs = store.data.items.filter((i) => i.personId === person.id);
   store.data.items = store.data.items.filter((i) => i.personId !== person.id);
   for (const item of store.data.items) if (item.claim && item.claim.by === person.id) item.claim = null;
   store.data.people = store.data.people.filter((p) => p.id !== person.id);
-  endSessions(person.id);
+  endSessions(store, person.id);
   await Promise.all(theirs.map((i) => store.removeImage(i.imageFile)));
   await store.save();
   res.json({ ok: true, removedItems: theirs.length });
@@ -675,15 +797,15 @@ async function runPriceCheck(item, mode) {
 }
 
 const modeFor = (item, asked) => (item.url && asked !== 'compare' ? 'link' : 'compare');
-const runningJob = (itemId, mode) => [...jobs.values()].find((j) => j.status === 'running' && j.itemId === itemId && j.mode === mode) || null;
+const runningJob = (store, itemId, mode) => [...jobs.values()].find((j) => j.status === 'running' && j.tree === store.key && j.itemId === itemId && j.mode === mode) || null;
 const jobView = (job) => ({ status: job.status, mode: job.mode, result: job.result || null, error: job.error || null });
+const SEARCHES_USED_UP = "This family's price searches are used up for the month. They start again on the 1st.";
 
-/** Starts a price check in the background. A second request for the same wish joins the one already running. */
-function startPriceCheck(item, mode) {
-  const existing = runningJob(item.id, mode);
-  if (existing) return existing;
-  const job = { id: newId(), status: 'running', mode, itemId: item.id, startedAt: Date.now() };
+/** Starts a price check in the background and counts it against the tree's monthly allowance. */
+function startPriceCheck(store, item, mode) {
+  const job = { id: newId(), status: 'running', mode, tree: store.key, itemId: item.id, startedAt: Date.now() };
   jobs.set(job.id, job);
+  countUse(store, 'searches');
   runPriceCheck({ ...item }, mode).then(async (result) => {
     job.status = 'done';
     job.result = { ...result, at: new Date().toISOString() };
@@ -705,19 +827,26 @@ function startPriceCheck(item, mode) {
   return job;
 }
 
-app.post('/api/admin/items/:id/price-check', smallJson, requireAdmin, (req, res) => {
+tree.post('/admin/items/:id/price-check', smallJson, requireAdmin, (req, res) => {
+  const { store } = req;
   const item = store.item(req.params.id);
   if (!item) return fail(res, 404, 'That wish is no longer on the list.');
   const mode = modeFor(item, req.body.mode);
   if (mode === 'compare' && !ai.available()) return fail(res, 503, 'Searching shops needs an Anthropic API key. Set ANTHROPIC_API_KEY on the server.');
-  const job = startPriceCheck(item, mode);
+  // A second request for the same wish joins the search already running.
+  let job = runningJob(store, item.id, mode);
+  if (!job) {
+    if (!withinAllowance(store, 'searches')) return fail(res, 429, SEARCHES_USED_UP);
+    job = startPriceCheck(store, item, mode);
+  }
   res.status(202).json({ jobId: job.id, mode });
 });
 
-app.get('/api/admin/jobs/:id', requireAdmin, (req, res) => {
+tree.get('/admin/jobs/:id', requireAdmin, (req, res) => {
+  const { store } = req;
   res.setHeader('Cache-Control', 'no-store');
   const job = jobs.get(req.params.id);
-  if (!job) return fail(res, 404, 'That price check expired. Run it again.');
+  if (!job || job.tree !== store.key) return fail(res, 404, 'That price check expired. Run it again.');
   res.json(jobView(job));
 });
 
@@ -730,10 +859,9 @@ app.get('/api/admin/jobs/:id', requireAdmin, (req, res) => {
  *
  * Searches cost money, so buyers get guard rails the organizer doesn't have: a
  * result is reused for a few hours instead of searching again, each visitor can
- * only start a handful in a row, and the whole family shares a daily cap.
+ * only start a handful in a row, and all buyers on the site share a daily cap.
  */
-const searchLimitSetting = Number(process.env.PRICE_SEARCH_DAILY_LIMIT);
-const PRICE_SEARCH_DAILY_LIMIT = process.env.PRICE_SEARCH_DAILY_LIMIT && Number.isFinite(searchLimitSetting) ? searchLimitSetting : 40;
+const PRICE_SEARCH_DAILY_LIMIT = envNumber('PRICE_SEARCH_DAILY_LIMIT', 40);
 const PRICE_REUSE_MS = 6 * 60 * 60 * 1000;
 const buyerSearchLimit = limiter(10 * 60 * 1000, 6);
 const searchDay = { date: '', count: 0 };
@@ -749,7 +877,8 @@ function buyerSearchAllowed(req) {
 
 const NOT_YOUR_GIFT = 'You can look up prices for gifts you have claimed.';
 
-app.post('/api/items/:id/price-check', smallJson, limitWrites, requirePerson, (req, res) => {
+tree.post('/items/:id/price-check', smallJson, limitWrites, requirePerson, (req, res) => {
+  const { store } = req;
   const viewer = req.person;
   const item = store.item(req.params.id);
   // Same answer whether the wish is unclaimed, claimed by someone else, or the
@@ -762,24 +891,178 @@ app.post('/api/items/:id/price-check', smallJson, limitWrites, requirePerson, (r
   if (last && last.result && last.result.kind === mode && Date.now() - Date.parse(last.at) < PRICE_REUSE_MS) {
     return res.json({ result: last.result, reused: true });
   }
-  const job = runningJob(item.id, mode) || (buyerSearchAllowed(req) ? startPriceCheck(item, mode) : null);
-  if (!job) return fail(res, 429, 'Price search has been used a lot today. Try again later, or ask the organizer to run it.');
+  let job = runningJob(store, item.id, mode);
+  if (!job) {
+    if (!withinAllowance(store, 'searches')) return fail(res, 429, SEARCHES_USED_UP);
+    if (!buyerSearchAllowed(req)) return fail(res, 429, 'Price search has been used a lot today. Try again later, or ask the organizer to run it.');
+    job = startPriceCheck(store, item, mode);
+  }
   res.status(202).json({ jobId: job.id, mode });
 });
 
-app.get('/api/jobs/:id', requirePerson, (req, res) => {
+tree.get('/jobs/:id', requirePerson, (req, res) => {
+  const { store } = req;
   res.setHeader('Cache-Control', 'no-store');
   const job = jobs.get(req.params.id);
-  const item = job ? store.item(job.itemId) : null;
+  const item = job && job.tree === store.key ? store.item(job.itemId) : null;
   if (!job || !item || !item.claim || item.claim.by !== req.person.id) return fail(res, 404, 'That price check expired. Run it again.');
   res.json(jobView(job));
 });
 
-// --------------------------------------------------------------- static --------
+// ============================================================================
+// The host page: where trees are created, capped and removed. One passcode,
+// separate from every family's organizer passcode. It shows counts, not content.
+// ============================================================================
 
-app.use('/uploads', express.static(store.uploads, { maxAge: '30d', immutable: true, index: false, dotfiles: 'deny' }));
-app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
+app.post('/api/host/login', smallJson, (req, res) => {
+  if (!HOST_PASSCODE) return fail(res, 503, 'No host passcode is set on the server yet. Set HOST_PASSCODE and restart.');
+  if (!loginLimit(`${req.ip} host`)) return fail(res, 429, 'Too many tries. Wait 15 minutes and try again.');
+  if (!sameText(req.body.passcode || '', HOST_PASSCODE)) return fail(res, 401, "That passcode isn't right.");
+  res.json({ token: signToken('host'), hours: TOKEN_HOURS });
+});
+
+function treeSummary(store) {
+  const meta = store.data.tree;
+  const usage = usageOf(store);
+  const limits = meta.limits || {};
+  return {
+    key: store.key,
+    name: meta.name,
+    title: meta.title || DEFAULT_TITLE,
+    createdAt: meta.createdAt,
+    isFirst: store.key === DEFAULT_KEY,
+    people: store.data.people.length,
+    wishes: store.data.items.filter((i) => !i.removedAt).length,
+    hasPasscode: Boolean(meta.organizer) || (store.key === DEFAULT_KEY && Boolean(ADMIN_PASSCODE)),
+    usage: { month: usage.month, lookups: usage.lookups, searches: usage.searches },
+    limits: { lookups: limits.lookups == null ? null : limits.lookups, searches: limits.searches == null ? null : limits.searches },
+  };
+}
+
+/** Reads a monthly limit from the host form: a whole number, or blank/null for "no cap". */
+function readLimit(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 0 && number <= 100000 ? number : undefined;
+}
+
+function readLimits(body) {
+  if (!body || typeof body !== 'object') return undefined;
+  const lookups = readLimit(body.lookups);
+  const searches = readLimit(body.searches);
+  return lookups === undefined || searches === undefined ? undefined : { lookups, searches };
+}
+
+app.get('/api/host/trees', requireHost, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    trees: trees.all().map(treeSummary).sort((x, y) => Number(y.isFirst) - Number(x.isFirst)), // your own tree first, then oldest to newest
+    defaults: { lookups: TREE_LOOKUP_LIMIT, searches: TREE_SEARCH_LIMIT },
+    claude: ai.available(),
+  });
+});
+
+app.post('/api/host/trees', smallJson, requireHost, wrap(async (req, res) => {
+  const name = clean(req.body.name, 40);
+  const problem = checkTreeName(name);
+  if (problem) return fail(res, 400, problem);
+  const passcode = String(req.body.passcode || '').trim();
+  if (passcode.length < 4) return fail(res, 400, 'Give the organizer a passcode of at least 4 characters.');
+  const limits = readLimits(req.body.limits || { lookups: TREE_LOOKUP_LIMIT, searches: TREE_SEARCH_LIMIT });
+  if (!limits) return fail(res, 400, 'Monthly limits must be whole numbers, or blank for no cap.');
+  if (trees.all().length >= MAX_TREES) return fail(res, 400, 'This site has as many trees as it can hold. Delete one first.');
+  const organizer = await hashSecret(passcode);
+  let store;
+  try {
+    store = trees.create({ name, title: clean(req.body.title, 60) || `${name} Christmas Wishlist`, organizer, limits });
+  } catch (err) {
+    if (err.status) return fail(res, err.status, err.message);
+    throw err;
+  }
+  await store.save();
+  res.status(201).json({ tree: treeSummary(store) });
+}));
+
+app.patch('/api/host/trees/:key', smallJson, requireHost, wrap(async (req, res) => {
+  const store = trees.get(req.params.key);
+  if (!store) return fail(res, 404, 'That tree is already gone.');
+  const meta = store.data.tree;
+  if ('title' in req.body) {
+    const title = clean(req.body.title, 60);
+    if (!title) return fail(res, 400, 'Give the tree a title.');
+    meta.title = title;
+  }
+  if ('limits' in req.body) {
+    const limits = readLimits(req.body.limits);
+    if (!limits) return fail(res, 400, 'Monthly limits must be whole numbers, or blank for no cap.');
+    meta.limits = limits;
+  }
+  if (req.body.passcode) {
+    const passcode = String(req.body.passcode).trim();
+    if (passcode.length < 4) return fail(res, 400, 'Give the organizer a passcode of at least 4 characters.');
+    meta.organizer = await hashSecret(passcode);
+  }
+  await store.save();
+  res.json({ tree: treeSummary(store) });
+}));
+
+app.delete('/api/host/trees/:key', smallJson, requireHost, wrap(async (req, res) => {
+  const store = trees.get(req.params.key);
+  if (!store) return fail(res, 404, 'That tree is already gone.');
+  if (store.key === DEFAULT_KEY) return fail(res, 400, 'This is the tree the main site address opens, so it cannot be deleted here.');
+  // Deleting wipes a family's lists and photos for good, so the name has to be typed out.
+  if (String(req.body.confirm || '').toLowerCase() !== store.key) return fail(res, 400, "Type the tree's name exactly to delete it.");
+  for (const person of store.data.people) pinFails.delete(person.id);
+  for (const [id, job] of jobs) if (job.tree === store.key) jobs.delete(id);
+  await trees.remove(store.key);
+  res.json({ ok: true });
+}));
+
+// ------------------------------------------------- addresses and static files ---
+
+/** Finds the tree a request is for, or answers 404. */
+function useTree(pick) {
+  return (req, res, next) => {
+    let store;
+    try { store = trees.get(pick(req)); } catch (err) { return next(err); }
+    if (!store) return fail(res, 404, "There's no wishlist at this address. Check the link.", 'no-tree');
+    req.store = store;
+    next();
+  };
+}
+
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+
+app.use('/api/t/:tree', useTree((req) => req.params.tree), tree);
+// Pages left open from before trees existed still call /api/...; they belong to the first tree.
+app.use('/api', useTree(() => DEFAULT_TREE), tree);
 app.use('/api', (req, res) => fail(res, 404, 'Not found.'));
+
+const UPLOAD_NAME = /^[a-f0-9]+\.(jpg|png|webp)$/;
+function sendUpload(res, store, file) {
+  if (!store || !UPLOAD_NAME.test(file)) return res.status(404).end();
+  res.sendFile(file, { root: store.uploads, maxAge: '30d', immutable: true }, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+}
+app.get('/uploads/:tree/:file', (req, res) => sendUpload(res, trees.get(req.params.tree), req.params.file));
+app.get('/uploads/:file', (req, res) => sendUpload(res, trees.get(DEFAULT_TREE), req.params.file)); // photo links from before trees
+
+app.use(express.static(path.join(__dirname, 'public'), { index: false, setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
+
+const PAGE = path.join(__dirname, 'public', 'index.html');
+const sendPage = (res) => { res.setHeader('Cache-Control', 'no-cache'); res.sendFile(PAGE); };
+
+// The bare address opens the first tree, so links shared before trees existed keep working.
+app.get('/', (req, res) => res.redirect(302, `/${DEFAULT_TREE}`));
+app.get('/host', (req, res) => sendPage(res));
+// Every tree is the same page at its own address: /Witkowski, /Smith, ...
+app.get('/:tree', (req, res, next) => {
+  let store;
+  try { store = trees.get(req.params.tree); } catch (err) { return next(err); }
+  if (store) return sendPage(res);
+  res.status(404).type('html').send('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>No wishlist here</title><link rel="stylesheet" href="/styles.css"><main id="app"><p class="empty">There\'s no wishlist at this address. Check the link, including the spelling of the name at the end.</p></main></html>');
+});
 
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   if (err && err.type === 'entity.too.large') return fail(res, 413, 'That photo is too big to send. Try a screenshot instead.');
@@ -790,11 +1073,14 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 
 if (require.main === module) {
   app.listen(PORT, () => {
+    const all = trees.all();
     console.log(`Family Christmas Wishlist is running on port ${PORT}`);
     console.log(`  Data folder:      ${DATA_DIR}`);
+    console.log(`  Trees:            ${all.length} (${all.map((s) => `/${s.data.tree.name}`).join(', ')})`);
     console.log(`  Photo reading:    ${ai.available() ? `on (${ai.MODEL})` : 'OFF - set ANTHROPIC_API_KEY'}`);
-    console.log(`  Organizer view:   ${ADMIN_PASSCODE ? 'on' : 'OFF - set ADMIN_PASSCODE'}`);
+    console.log(`  Organizer view:   ${ADMIN_PASSCODE ? 'on' : `OFF for /${DEFAULT_TREE} - set ADMIN_PASSCODE`}`);
+    console.log(`  Host page:        ${HOST_PASSCODE ? 'on at /host' : 'OFF - set HOST_PASSCODE'}`);
   });
 }
 
-module.exports = { app, store };
+module.exports = { app, trees, DEFAULT_TREE };

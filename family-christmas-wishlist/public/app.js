@@ -39,16 +39,34 @@
     set(key, value) { try { value == null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value); } catch { /* private mode */ } },
   };
 
-  let adminToken = session.get('wishlist.admin');
+  /*
+   * Which family's tree is this? The name at the end of the address says:
+   * /Witkowski is the Witkowski tree, /Smith is the Smith tree. Each tree keeps
+   * its own sign-in on this device, so the two never mix. /host is the page
+   * where trees are created.
+   */
+  let firstPart = '';
+  try { firstPart = decodeURIComponent(location.pathname.split('/')[1] || ''); } catch { /* odd address: treated as no tree */ }
+  const HOST = firstPart.toLowerCase() === 'host';
+  const TREE = HOST ? '' : firstPart;
+  const TREE_KEY = TREE.toLowerCase();
+  const SESSION_KEY = `wishlist.session.${TREE_KEY}`;
+  const ADMIN_KEY = `wishlist.admin.${TREE_KEY}`;
+  /** Family requests go to this tree's own corner of the server; host requests go to the host's. */
+  const treeApi = (path) => (path.startsWith('/api/host') ? path : `/api/t/${encodeURIComponent(TREE)}${path.slice(4)}`);
 
-  async function api(path, { method = 'GET', body, admin = false } = {}) {
+  let adminToken = session.get(ADMIN_KEY);
+  let hostToken = session.get('wishlist.host');
+
+  async function api(path, { method = 'GET', body, admin = false, host = false } = {}) {
     const headers = {};
     if (body) headers['Content-Type'] = 'application/json';
-    if (admin) headers.Authorization = `Bearer ${adminToken}`;
-    if (sessionToken) headers['X-Wishlist-Session'] = sessionToken;
+    if (host) headers.Authorization = `Bearer ${hostToken}`;
+    else if (admin) headers.Authorization = `Bearer ${adminToken}`;
+    if (sessionToken && !host) headers['X-Wishlist-Session'] = sessionToken;
     let res;
     try {
-      res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+      res = await fetch(treeApi(path), { method, headers, body: body ? JSON.stringify(body) : undefined });
     } catch {
       throw new Error("Can't reach the wishlist. Check your connection and try again.");
     }
@@ -97,7 +115,10 @@
   let state = { people: [], items: [], features: {} };
   let lastJson = '';
   // Who is signed in comes from the server, looked up from this device's session token.
-  let sessionToken = storage.get('wishlist.session');
+  // A device signed in before trees existed kept its token under the old name; it is
+  // tried once here and, if this tree accepts it, filed under the tree's own name.
+  let sessionToken = storage.get(SESSION_KEY) || storage.get('wishlist.session');
+  let oldStyleToken = !storage.get(SESSION_KEY) && Boolean(sessionToken);
   let me = null;
   let view = 'mine';
   let loaded = false;
@@ -110,13 +131,22 @@
     state = data;
     loaded = true;
     me = state.me ? state.me.id : null;
+    if (me && oldStyleToken) { storage.set(SESSION_KEY, sessionToken); storage.set('wishlist.session', null); }
+    oldStyleToken = false;
     if (!me && sessionToken) setSession(null);
+    showTreeTitle(state.tree && state.tree.title);
     if (!isAdminRoute()) render();
+  }
+
+  function showTreeTitle(title) {
+    if (!title) return;
+    $('.title').textContent = title;
+    document.title = title;
   }
 
   function setSession(token) {
     sessionToken = token || null;
-    storage.set('wishlist.session', sessionToken);
+    storage.set(SESSION_KEY, sessionToken);
     storage.set('wishlist.me', null); // left over from before PINs
     if (!sessionToken) me = null;
   }
@@ -132,6 +162,7 @@
   const isAdminRoute = () => location.hash === '#admin';
 
   function render() {
+    if (HOST) return renderHost();
     if (isAdminRoute()) return renderAdmin();
     if (!loaded) return;
     if (!me) return renderPicker();
@@ -739,7 +770,7 @@
 
   function setAdminToken(token) {
     adminToken = token;
-    session.set('wishlist.admin', token);
+    session.set(ADMIN_KEY, token);
   }
 
   function leaveAdmin() {
@@ -990,16 +1021,222 @@
 
   async function downloadCsv() {
     try {
-      const res = await fetch('/api/admin/export.csv', { headers: { Authorization: `Bearer ${adminToken}`, ...(sessionToken ? { 'X-Wishlist-Session': sessionToken } : {}) } });
+      const res = await fetch(treeApi('/api/admin/export.csv'), { headers: { Authorization: `Bearer ${adminToken}`, ...(sessionToken ? { 'X-Wishlist-Session': sessionToken } : {}) } });
       if (res.status === 401) { setAdminToken(null); return renderAdmin(); }
       if (!res.ok) throw new Error("The CSV couldn't be made. Try again.");
       const blob = await res.blob();
-      const link = el('a', { href: URL.createObjectURL(blob), download: `christmas-wishlist-${new Date().toISOString().slice(0, 10)}.csv` });
+      const link = el('a', { href: URL.createObjectURL(blob), download: `${TREE_KEY}-christmas-wishlist-${new Date().toISOString().slice(0, 10)}.csv` });
       document.body.append(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(link.href), 10000);
     } catch (err) { toast(err.message, true); }
+  }
+
+  // --------------------------------------------------------------- host -----
+
+  /*
+   * The host page (/host): the one place trees are created, capped and deleted.
+   * It shows how many people and wishes each tree has and how much of its monthly
+   * Claude allowance it has used, but never what anyone wished for.
+   */
+  let hostData = null;
+
+  function setHostToken(token) {
+    hostToken = token;
+    session.set('wishlist.host', token);
+  }
+
+  function renderHostLogin() {
+    const input = el('input', { id: 'host-passcode', type: 'password', autocomplete: 'off', enterkeyhint: 'go' });
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: 'Open host page' });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'host-passcode', text: 'Host passcode' }), input),
+      error,
+      el('div', { class: 'form-buttons' }, submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      try {
+        const { token } = await api('/api/host/login', { method: 'POST', body: { passcode: input.value } });
+        setHostToken(token);
+        renderHost();
+      } catch (err) {
+        error.textContent = err.message;
+        submit.disabled = false;
+        input.select();
+      }
+    });
+    app.replaceChildren(el('section', { class: 'admin-login' }, el('h2', { text: 'Host page' }), form));
+    input.focus();
+  }
+
+  async function renderHost() {
+    document.body.dataset.screen = 'admin';
+    tabs.hidden = true;
+    document.title = 'Wishlist host';
+    if (!hostToken) return renderHostLogin();
+    try {
+      hostData = await api('/api/host/trees', { host: true });
+    } catch (err) {
+      if (err.status === 401) { setHostToken(null); return renderHostLogin(); }
+      if (!hostData) { app.replaceChildren(el('p', { class: 'empty', text: err.message })); return; }
+      toast(err.message, true);
+    }
+    drawHost();
+  }
+
+  const linkFor = (tree) => `${location.origin}/${tree.name}`;
+  const capText = (used, cap) => (cap == null ? `${used} used, no cap` : `${used} of ${cap}`);
+
+  function limitField(id, label, value) {
+    return el('div', { class: 'field' },
+      el('label', { for: id }, label, el('span', { class: 'optional', text: ' (blank = no cap)' })),
+      el('input', { id, type: 'text', inputmode: 'numeric', maxlength: '6', autocomplete: 'off', value: value == null ? '' : String(value) }));
+  }
+
+  function drawHost() {
+    const { trees, defaults, claude } = hostData;
+
+    const bar = el('div', { class: 'admin-bar' },
+      el('h2', { class: 'section-title', text: 'Family trees' }),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'btn small green', type: 'button', onclick: renderHost, text: 'Refresh' }),
+      el('button', { class: 'btn small green', type: 'button', onclick: () => { setHostToken(null); renderHost(); }, text: 'Lock' }));
+
+    const summary = el('p', { class: 'admin-summary note' },
+      `${plural(trees.length, 'tree')}. Each family has its own link, names, PINs and organizer passcode, and can't see any other tree. `,
+      claude
+        ? "Photo reading and price searches are billed to your Anthropic account, so each tree has a monthly allowance."
+        : 'Photo reading and price search are off until ANTHROPIC_API_KEY is set on the server.');
+
+    const head = el('tr', null, ['Family', 'Link', 'People', 'Wishes', 'Photo and link lookups this month', 'Price searches this month', 'Created', ''].map((h) => el('th', { scope: 'col', text: h })));
+    const body = el('tbody');
+    for (const tree of trees) {
+      const link = linkFor(tree);
+      const usedUp = (kind) => tree.limits[kind] != null && tree.usage[kind] >= tree.limits[kind];
+      const usageCell = (kind) => el('td', null, capText(tree.usage[kind], tree.limits[kind]), usedUp(kind) ? el('div', null, el('span', { class: 'badge red', text: 'Used up' })) : null);
+      const copy = el('button', { class: 'link-button', type: 'button', text: 'Copy link', onclick: async () => {
+        try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch { toast(link); }
+      } });
+      const actions = el('div', { class: 'row-actions' },
+        el('button', { class: 'btn', type: 'button', onclick: () => openTreeEdit(tree), text: 'Edit' }),
+        tree.isFirst ? null : el('button', { class: 'btn quiet', type: 'button', onclick: () => openTreeDelete(tree), text: 'Delete' }));
+      body.append(el('tr', null,
+        el('td', { class: 'wrap' }, el('strong', { text: tree.name }), el('div', { class: 'muted', text: tree.title }),
+          tree.isFirst ? el('div', null, el('span', { class: 'badge plain', text: 'Your first tree' })) : null,
+          tree.hasPasscode ? null : el('div', null, el('span', { class: 'badge red', text: 'No organizer passcode' }))),
+        el('td', null, el('a', { href: link, target: '_blank', rel: 'noopener', text: `/${tree.name}` }), el('div', null, copy)),
+        el('td', null, String(tree.people)),
+        el('td', null, String(tree.wishes)),
+        usageCell('lookups'),
+        usageCell('searches'),
+        el('td', null, shortDate(tree.createdAt)),
+        el('td', null, actions)));
+    }
+    const table = el('div', { class: 'panel table-scroll' }, el('table', { class: 'items' }, el('thead', null, head), body));
+
+    // ---- new tree
+    const name = el('input', { id: 'tree-name', type: 'text', maxlength: '30', autocomplete: 'off', autocapitalize: 'words', spellcheck: 'false', placeholder: 'Smith' });
+    const title = el('input', { id: 'tree-title', type: 'text', maxlength: '60', autocomplete: 'off', placeholder: 'Smith Christmas Wishlist' });
+    const passcode = el('input', { id: 'tree-passcode', type: 'text', maxlength: '60', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    const preview = el('p', { class: 'muted host-preview', text: `Their link will be ${location.origin}/…` });
+    name.addEventListener('input', () => {
+      const typed = name.value.trim();
+      preview.textContent = `Their link will be ${location.origin}/${typed || '…'}`;
+      title.placeholder = `${typed || 'Smith'} Christmas Wishlist`;
+    });
+    const lookups = limitField('tree-lookups', 'Photo and link lookups per month', defaults.lookups);
+    const searches = limitField('tree-searches', 'Price searches per month', defaults.searches);
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const submit = el('button', { class: 'btn', type: 'submit', text: 'Create tree' });
+    const form = el('form', { class: 'form host-form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'tree-name', text: 'Family name (this becomes their link)' }), name, preview),
+      el('div', { class: 'field' }, el('label', { for: 'tree-title' }, 'Title on their page', el('span', { class: 'optional', text: ' (optional)' })), title),
+      el('div', { class: 'field' }, el('label', { for: 'tree-passcode', text: 'Organizer passcode for this family' }), passcode),
+      lookups, searches,
+      el('div', { class: 'host-form-end' }, error, submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const made = await api('/api/host/trees', { method: 'POST', host: true, body: {
+          name: name.value.trim(), title: title.value.trim(), passcode: passcode.value,
+          limits: { lookups: $('#tree-lookups').value.trim(), searches: $('#tree-searches').value.trim() },
+        } });
+        toast(`Created. Send them ${linkFor(made.tree)}`);
+        renderHost();
+      } catch (err) {
+        if (err.status === 401) { setHostToken(null); return renderHost(); }
+        error.textContent = err.message;
+        submit.disabled = false;
+      }
+    });
+    const create = el('section', { class: 'panel people-admin' },
+      el('h3', { text: 'Start a tree for another family' }),
+      el('p', { class: 'muted people-help', text: 'Give the family their link and their organizer passcode. Whoever runs their gift exchange opens the link, taps Organizer at the bottom, and enters the passcode. Everyone else just taps their name and picks a PIN.' }),
+      form);
+
+    app.replaceChildren(bar, summary, table, create);
+  }
+
+  function openTreeEdit(tree) {
+    const title = el('input', { id: 'edit-title', type: 'text', maxlength: '60', autocomplete: 'off', value: tree.title });
+    const passcode = el('input', { id: 'edit-passcode', type: 'text', maxlength: '60', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Leave blank to keep the current one' });
+    const lookups = limitField('edit-lookups', 'Photo and link lookups per month', tree.limits.lookups);
+    const searches = limitField('edit-searches', 'Price searches per month', tree.limits.searches);
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: 'Save changes' });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'edit-title', text: 'Title on their page' }), title),
+      el('div', { class: 'field' }, el('label', { for: 'edit-passcode', text: 'New organizer passcode' }), passcode),
+      lookups, searches, error,
+      el('div', { class: 'form-buttons' }, submit, el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Cancel' })));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      const body = { title: title.value.trim(), limits: { lookups: $('#edit-lookups').value.trim(), searches: $('#edit-searches').value.trim() } };
+      if (passcode.value.trim()) body.passcode = passcode.value;
+      try {
+        await api(`/api/host/trees/${tree.key}`, { method: 'PATCH', host: true, body });
+        closeSheet();
+        toast('Changes saved');
+        renderHost();
+      } catch (err) {
+        error.textContent = err.message;
+        submit.disabled = false;
+      }
+    });
+    openSheet(`Edit the ${tree.name} tree`, form, `This month so far: ${tree.usage.lookups} photo and link lookups, ${tree.usage.searches} price searches. The link /${tree.name} can't be changed.`);
+  }
+
+  function openTreeDelete(tree) {
+    const input = el('input', { id: 'delete-confirm', type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    const error = el('p', { class: 'form-error', role: 'alert' });
+    const submit = el('button', { class: 'btn block', type: 'submit', text: `Delete the ${tree.name} tree for good` });
+    const form = el('form', { class: 'form', novalidate: true },
+      el('div', { class: 'field' }, el('label', { for: 'delete-confirm', text: `Type ${tree.name} to confirm` }), input),
+      error,
+      el('div', { class: 'form-buttons' }, submit, el('button', { class: 'btn quiet block', type: 'button', onclick: closeSheet, text: 'Keep it' })));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        await api(`/api/host/trees/${tree.key}`, { method: 'DELETE', host: true, body: { confirm: input.value.trim() } });
+        closeSheet();
+        toast(`The ${tree.name} tree is deleted`);
+        renderHost();
+      } catch (err) {
+        error.textContent = err.message;
+        submit.disabled = false;
+      }
+    });
+    openSheet(`Delete the ${tree.name} tree?`, form, `This erases ${plural(tree.people, 'person', 'people')}, ${plural(tree.wishes, 'wish', 'wishes')} and their photos, and the link /${tree.name} stops working. It can't be undone.`);
+    input.focus();
   }
 
   // --------------------------------------------------------------- snow -----
@@ -1105,16 +1342,19 @@
   // -------------------------------------------------------------- start -----
 
   window.addEventListener('hashchange', () => {
+    if (HOST) return;
     window.scrollTo(0, 0);
     if (!isAdminRoute() && !loaded) refresh(true).catch(() => {});
     render();
   });
 
+  startSnow();
+  if (HOST) { renderHost(); return; }
+
   // Keep claims fresh while the page is open.
   setInterval(() => { if (!document.hidden && !isAdminRoute()) refresh().catch(() => {}); }, 20000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && !isAdminRoute()) refresh().catch(() => {}); });
 
-  startSnow();
   refresh(true).catch((err) => {
     if (!isAdminRoute()) app.replaceChildren(el('p', { class: 'empty', text: err.message }), el('p', { class: 'page-foot' }, el('button', { class: 'link-button', type: 'button', onclick: () => location.reload(), text: 'Try again' })));
   });
