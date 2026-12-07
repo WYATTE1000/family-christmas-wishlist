@@ -364,6 +364,11 @@ body[data-screen="admin"] #app { max-width: 1240px; }
   text-decoration: none;
 }
 .thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb.finding { display: flex; flex-direction: column; gap: 2px; font-size: 1.6rem; text-align: center; }
+.thumb.finding .thumb-gift { animation: picture-wait 1.4s ease-in-out infinite; }
+.thumb-note { font-size: 0.72rem; line-height: 1.15; color: var(--ink-soft); padding: 0 4px; }
+@keyframes picture-wait { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { .thumb.finding .thumb-gift { animation: none; } }
 
 .wish-text { flex: 1; min-width: 0; }
 .wish-title { font-weight: 700; font-size: 1.2rem; line-height: 1.25; overflow-wrap: anywhere; }
@@ -420,14 +425,22 @@ body[data-screen="admin"] #app { max-width: 1240px; }
 .person { margin-top: 30px; }
 
 /* Each person's list is headed by a gift tag: notched corners, eyelet, string. */
+.gift-tag-heading { margin: 0 0 12px 10px; }
 .gift-tag {
   position: relative;
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
   gap: 4px 10px;
-  margin: 0 0 12px 10px;
+  width: 100%;
+  min-height: 56px;
+  margin: 0;
   padding: 12px 18px 12px 46px;
+  border: 0;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
   background: var(--gold);
   color: var(--ink);
   -webkit-clip-path: polygon(20px 0, 100% 0, 100% 100%, 20px 100%, 0 calc(100% - 20px), 0 20px);
@@ -449,6 +462,80 @@ body[data-screen="admin"] #app { max-width: 1240px; }
 .gift-tag-name { font-family: var(--display); font-weight: 800; font-size: 1.5rem; line-height: 1.1; overflow-wrap: anywhere; }
 .gift-tag-count { font-size: 1rem; }
 .person.own .gift-tag { background: var(--eggnog); }
+
+/* The ribbon folds its list away. It always says what a tap will do ("Hide" or
+   "Show"), with an arrow pointing down while open and sideways when folded. The
+   tag's notched shape clips an outline, so keyboard focus is a ring inside it. */
+span.gift-tag { cursor: default; }
+.gift-tag-action {
+  margin-left: auto;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 8px;
+  font-weight: 700;
+  font-size: 1rem;
+  white-space: nowrap;
+}
+.gift-tag-fold {
+  width: 10px;
+  height: 10px;
+  margin: -4px 2px 0;
+  border-right: 3px solid currentColor;
+  border-bottom: 3px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.2s ease, margin 0.2s ease;
+}
+.gift-tag[aria-expanded="false"] .gift-tag-fold { transform: rotate(-45deg); margin: 0 4px 0 0; }
+.gift-tag:focus-visible { outline: none; box-shadow: inset 0 0 0 3px var(--ink); }
+button.gift-tag:active { filter: brightness(0.95); }
+/* Name and count wrap together on the left; Hide/Show stays put on the right. */
+button.gift-tag { align-items: center; flex-wrap: nowrap; }
+.gift-tag-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+
+/* What a folded list leaves behind: a strip that looks like the edges of the
+   cards tucked under the ribbon and says how many are hidden. */
+.fold-stub {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 56px;
+  margin: -4px 0 0;
+  padding: 12px 16px;
+  /* Solid and gold-edged, so it can't be confused with the dashed "hasn't added
+     anything yet" box a person with no wishes gets. */
+  border: 2px solid var(--gold);
+  border-radius: 16px;
+  background: rgba(233, 185, 73, 0.16);
+  color: var(--eggnog);
+  font: inherit;
+  font-weight: 700;
+  font-size: 1.05rem;
+  text-align: left;
+}
+.fold-stub:active { background: rgba(233, 185, 73, 0.26); }
+.fold-stub-stack {
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 26px;
+}
+.fold-stub-stack::before, .fold-stub-stack::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--eggnog);
+}
+.fold-stub-stack::before { top: 0; opacity: 0.55; transform: scale(0.82); }
+.fold-stub-stack::after { bottom: 0; }
+
+@media (prefers-reduced-motion: reduce) { .gift-tag-fold { transition: none; } }
 
 /* ------------------------------------------------------------- tabs ------- */
 
@@ -582,6 +669,12 @@ body[data-screen="admin"] #app { max-width: 1240px; }
   place-items: center;
 }
 .preview-photo img { max-height: 240px; width: auto; object-fit: contain; }
+
+.field-label { display: block; font-weight: 700; margin-bottom: 6px; font-size: 1.08rem; }
+.picture-field .preview-photo { margin-top: 0; }
+.picture-note { padding: 14px; border-radius: 14px; background: var(--snow); box-shadow: inset 0 0 0 2px var(--eggnog-line); color: var(--ink-soft); }
+.picture-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.picture-buttons .btn { flex: 1 1 140px; }
 
 .working { text-align: center; padding: 26px 0 10px; }
 .working-text { font-family: var(--display); font-weight: 800; font-size: 1.4rem; color: var(--fir); }

@@ -109,13 +109,35 @@ function firstImage(value) {
   return '';
 }
 
+const testShop = (u) => process.env.ALLOW_PRIVATE_FETCH === '1' && u.hostname === '127.0.0.1';
+
 function absoluteImage(src, base) {
   if (!src) return '';
   try {
     const u = new URL(decodeEntities(src), base);
-    if (u.protocol === 'http:') u.protocol = 'https:'; // a plain-http picture would be blocked on our https page
-    return u.protocol === 'https:' && u.href.length <= 2000 ? u.href : '';
+    // A plain-http picture would be blocked on our https page. (The tests' local shop is the exception.)
+    if (u.protocol === 'http:' && !testShop(u)) u.protocol = 'https:';
+    const ok = u.protocol === 'https:' || testShop(u);
+    return ok && u.href.length <= 2000 ? u.href : '';
   } catch { return ''; }
+}
+
+/**
+ * The main product photo on shops that don't publish it in the usual tags.
+ * Amazon puts it on the main image as data-old-hires, or in its gallery data as "hiRes".
+ */
+function shopPhoto(html) {
+  const hires = /data-old-hires\s*=\s*["'](https:[^"']+)["']/i.exec(html)
+    || /"hiRes"\s*:\s*"(https:[^"]+)"/.exec(html)
+    || /"large"\s*:\s*"(https:[^"]+\.(?:jpg|jpeg|png|webp))"/i.exec(html);
+  if (hires) return hires[1];
+  const main = /<img\b[^>]*\bid\s*=\s*["']landingImage["'][^>]*>/i.exec(html);
+  if (main) {
+    const attrs = parseAttrs(main[0]);
+    return attrs['data-old-hires'] || attrs.src || '';
+  }
+  const rel = /<link\b[^>]*rel\s*=\s*["']image_src["'][^>]*>/i.exec(html);
+  return rel ? parseAttrs(rel[0]).href || '' : '';
 }
 
 const WALL = /robot check|access denied|just a moment|attention required|are you a (human|robot)|captcha|pardon our interruption|verify (you are|you're) (a )?human|forbidden|page not found|error 40\d|security check|unusual traffic|sorry! something went wrong|bot or not/i;
@@ -159,11 +181,15 @@ function parsePage(html, pageUrl) {
     }
   }
 
-  const image = absoluteImage(firstImage(product.image) || meta['og:image:secure_url'] || meta['og:image'] || meta['twitter:image'] || meta['twitter:image:src'], pageUrl);
+  const tagged = firstImage(product.image) || meta['og:image:secure_url'] || meta['og:image'] || meta['twitter:image'] || meta['twitter:image:src'] || meta.image;
+  const fromShop = tagged ? '' : shopPhoto(html);
+  const image = absoluteImage(tagged || fromShop, pageUrl);
 
   return {
     title,
-    image: title ? image : '',
+    // A page that won't tell us what it is usually shows a logo, not the product,
+    // so its picture is only trusted alongside a title (or from the shop's own photo slot).
+    image: title || fromShop ? image : '',
     price: title && price ? formatPrice(price.amount, price.currency) : '',
     priceNumber: title && price ? price.amount : null,
     site,

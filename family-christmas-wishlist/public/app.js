@@ -136,6 +136,15 @@
     if (!me && sessionToken) setSession(null);
     showTreeTitle(state.tree && state.tree.title);
     if (!isAdminRoute()) render();
+    watchForPictures();
+  }
+
+  /** While any picture is being looked for, check back every few seconds so it appears on its own. */
+  let pictureTimer = 0;
+  function watchForPictures() {
+    clearTimeout(pictureTimer);
+    if (!state.items.some((item) => item.findingPicture)) return;
+    pictureTimer = setTimeout(() => { if (!document.hidden) refresh().catch(() => {}); else watchForPictures(); }, 4000);
   }
 
   function showTreeTitle(title) {
@@ -375,12 +384,65 @@
       sections);
   }
 
+  /*
+   * Folding lists away. Tapping a person's gift-tag ribbon hides the wishes under
+   * it; tapping again brings them back. This phone remembers which ribbons are
+   * folded (per family tree, and separately for each tab), so the lists stay the
+   * way you left them when the page refreshes or you come back later.
+   */
+  const FOLDED_KEY = `wishlist.folded.${TREE_KEY}`;
+  const folded = new Set((() => {
+    try { const saved = JSON.parse(storage.get(FOLDED_KEY) || '[]'); return Array.isArray(saved) ? saved : []; } catch { return []; }
+  })());
+
+  /**
+   * A person's section. With wishes, the ribbon is a button that folds them away,
+   * and a folded list is never mistaken for an empty one: the ribbon still shows
+   * the count and says "Show", and a strip under it says how many are hidden.
+   * With no wishes there is nothing to fold, so the ribbon is a plain heading.
+   */
+  function foldingSection(key, className, name, count, words, body) {
+    const countText = count ? plural(count, words[0], words[1]) : '';
+    if (!count) {
+      return el('section', { class: className },
+        el('h3', { class: 'gift-tag-heading' }, el('span', { class: 'gift-tag' }, el('span', { class: 'gift-tag-name', text: name }))),
+        body);
+    }
+    const bodyId = `fold-${key.replace(/[^a-z0-9-]/gi, '-')}`;
+    const wrap = el('div', { class: 'fold-body', id: bodyId }, body);
+    const action = el('span', { class: 'gift-tag-action' });
+    const tag = el('button', { class: 'gift-tag', type: 'button', 'aria-controls': bodyId },
+      el('span', { class: 'gift-tag-label' },
+        el('span', { class: 'gift-tag-name', text: name }),
+        el('span', { class: 'gift-tag-count', text: countText })),
+      action);
+    const stub = el('button', { class: 'fold-stub', type: 'button', 'aria-controls': bodyId },
+      el('span', { class: 'fold-stub-stack', 'aria-hidden': 'true' }),
+      el('span', { text: `${countText} hidden. Tap to show ${count === 1 ? 'it' : 'them'}.` }));
+
+    const show = (open) => {
+      wrap.hidden = !open;
+      stub.hidden = open;
+      tag.setAttribute('aria-expanded', String(open));
+      stub.setAttribute('aria-expanded', String(open));
+      action.replaceChildren(el('span', { text: open ? 'Hide' : 'Show' }), el('span', { class: 'gift-tag-fold', 'aria-hidden': 'true' }));
+    };
+    const toggle = () => {
+      const open = wrap.hidden;
+      show(open);
+      if (open) folded.delete(key); else folded.add(key);
+      storage.set(FOLDED_KEY, JSON.stringify([...folded]));
+    };
+    tag.addEventListener('click', toggle);
+    stub.addEventListener('click', toggle);
+    show(!folded.has(key));
+    return el('section', { class: className }, el('h3', { class: 'gift-tag-heading' }, tag), stub, wrap);
+  }
+
   function personSection(person, own) {
     const items = state.items.filter((item) => item.personId === person.id);
-    return el('section', { class: `person${own ? ' own' : ''}` },
-      el('h3', { class: 'gift-tag' },
-        el('span', { class: 'gift-tag-name', text: own ? 'Your list' : `For ${person.name}` }),
-        el('span', { class: 'gift-tag-count', text: items.length ? plural(items.length, 'wish', 'wishes') : '' })),
+    return foldingSection(`everyone:${person.id}`, `person${own ? ' own' : ''}`,
+      own ? 'Your list' : `For ${person.name}`, items.length, ['wish', 'wishes'],
       items.length
         ? el('ul', { class: 'wishes' }, items.map((item) => wishCard(item, own ? 'own-preview' : 'shop', person)))
         : el('p', { class: 'empty', text: own ? "You haven't added anything yet." : `${person.name} hasn't added anything yet.` }));
@@ -393,6 +455,9 @@
       const img = el('img', { src: item.image, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
       img.addEventListener('error', () => { box.replaceChildren('🎁'); box.removeAttribute('href'); });
       box.append(img);
+    } else if (item.findingPicture) {
+      box.classList.add('finding');
+      box.append(el('span', { class: 'thumb-gift', 'aria-hidden': 'true', text: '🎁' }), el('span', { class: 'thumb-note', text: 'Finding a picture…' }));
     } else {
       box.append('🎁');
     }
@@ -458,9 +523,11 @@
     return el('div', null, title,
       el('p', { class: 'how-claims', text: "These are the gifts you've claimed. Tap a button to look up current prices. The people they're for can't see any of this." }),
       state.features && state.features.priceSearch ? null : el('p', { class: 'note buy-note', text: "Searching across shops isn't set up yet, so only “Check price” on linked gifts works for now." }),
-      people.map((p) => el('section', { class: 'person' },
-        el('h3', { class: 'gift-tag' }, el('span', { class: 'gift-tag-name', text: `For ${p.name}` })),
-        el('ul', { class: 'wishes' }, mine.filter((item) => item.personId === p.id).map((item) => buyCard(item, p))))));
+      people.map((p) => {
+        const gifts = mine.filter((item) => item.personId === p.id);
+        return foldingSection(`buying:${p.id}`, 'person', `For ${p.name}`, gifts.length, ['gift', 'gifts'],
+          el('ul', { class: 'wishes' }, gifts.map((item) => buyCard(item, p))));
+      }));
   }
 
   function buyCard(item, owner) {
@@ -703,13 +770,51 @@
     const save = el('button', { class: 'btn block', type: 'submit', text: editing ? 'Save changes' : 'Save to my list' });
     const optional = () => el('span', { class: 'optional', text: ' (optional)' });
 
-    const picture = editing ? existing.image : draft.image || draft.imageUrl;
-    let preview = null;
-    if (picture) {
-      const img = el('img', { src: picture, alt: 'Picture for this wish', referrerpolicy: 'no-referrer' });
-      preview = el('div', { class: 'preview-photo' }, img);
-      img.addEventListener('error', () => preview.remove());
+    /*
+     * The picture. Whatever is shown can be swapped for your own photo or removed.
+     * A wish saved without one gets a picture found for it automatically.
+     */
+    let picture = editing ? existing.image : draft.image || draft.imageUrl || '';
+    let ownPhoto = null;     // a photo picked here, as a data URL
+    let dropPicture = false; // "Remove picture"
+    let askToFind = false;   // "Find one for me" on an existing wish
+    const pictureInput = el('input', { type: 'file', accept: 'image/*', hidden: true });
+    const pictureBox = el('div', { class: 'picture-field' });
+
+    function drawPicture() {
+      const showing = ownPhoto || (dropPicture ? '' : picture);
+      const parts = [];
+      if (showing) {
+        const img = el('img', { src: showing, alt: 'Picture for this wish', referrerpolicy: 'no-referrer' });
+        img.addEventListener('error', () => { picture = ''; drawPicture(); });
+        parts.push(el('div', { class: 'preview-photo' }, img));
+      } else if (askToFind || (!editing && !existing)) {
+        parts.push(el('p', { class: 'picture-note', text: askToFind ? "We'll look for a picture when you save." : "No picture yet. We'll find one when you save, or add your own." }));
+      } else {
+        parts.push(el('p', { class: 'picture-note', text: 'This wish has no picture yet.' }));
+      }
+      const buttons = el('div', { class: 'picture-buttons' },
+        el('button', { class: 'btn quiet small', type: 'button', onclick: () => pictureInput.click(), text: showing ? 'Change picture' : 'Add a picture' }));
+      if (showing) {
+        buttons.append(el('button', { class: 'btn quiet small', type: 'button', text: 'Remove picture', onclick: () => {
+          ownPhoto = null; dropPicture = true; askToFind = false; drawPicture();
+        } }));
+      } else if (editing && !askToFind && state.features && state.features.photoReading) {
+        buttons.append(el('button', { class: 'btn quiet small', type: 'button', text: 'Find one for me', onclick: () => { askToFind = true; drawPicture(); } }));
+      }
+      pictureBox.replaceChildren(...parts, buttons, pictureInput);
     }
+    pictureInput.addEventListener('change', async () => {
+      const file = pictureInput.files && pictureInput.files[0];
+      pictureInput.value = '';
+      if (!file) return;
+      try {
+        ownPhoto = await shrinkPhoto(file);
+        dropPicture = false;
+        askToFind = false;
+        drawPicture();
+      } catch (err) { error.textContent = err.message; }
+    });
 
     let removeButton = null;
     if (editing) {
@@ -728,6 +833,7 @@
 
     const form = el('form', { class: 'form', novalidate: true },
       el('div', { class: 'field' }, el('label', { for: 'wish-title', text: 'What is it?' }), title),
+      el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Picture' }), pictureBox),
       el('div', { class: 'field' }, el('label', { for: 'wish-price' }, 'Price', optional()), price),
       el('div', { class: 'field' }, el('label', { for: 'wish-link' }, 'Link', optional()), link),
       el('div', { class: 'field' }, el('label', { for: 'wish-notes' }, 'Notes', optional()), notes),
@@ -744,9 +850,16 @@
       error.textContent = '';
       try {
         if (editing) {
-          await api(`/api/items/${existing.id}`, { method: 'PATCH', body: fields });
+          const body = { ...fields };
+          if (ownPhoto) body.image = ownPhoto;
+          else if (dropPicture && existing.image) body.removeImage = true;
+          if (askToFind) body.findPicture = true;
+          await api(`/api/items/${existing.id}`, { method: 'PATCH', body });
         } else {
-          await api('/api/items', { method: 'POST', body: { source, ...fields, image: draft.image || undefined, imageUrl: draft.imageUrl || undefined } });
+          const keep = !dropPicture;
+          await api('/api/items', { method: 'POST', body: { source, ...fields,
+            image: ownPhoto || (keep && draft.image) || undefined,
+            imageUrl: ownPhoto || !keep ? undefined : draft.imageUrl || undefined } });
         }
         closeSheet();
         toast(editing ? 'Changes saved' : 'Saved to your list');
@@ -759,7 +872,8 @@
     });
 
     const heading = editing ? 'Edit this wish' : source === 'idea' ? 'Type an idea' : 'Does this look right?';
-    openSheet(heading, el('div', null, preview, form), editing ? null : draft.hint);
+    drawPicture();
+    openSheet(heading, form, editing ? null : draft.hint);
     if (!editing && !title.value) title.focus();
   }
 
@@ -822,7 +936,8 @@
   }
 
   function drawAdmin() {
-    const { rows, people, priceSearch } = adminData;
+    const { rows, people, priceSearch, pictureSearch } = adminData;
+    const noPicture = rows.filter((r) => !r.image && !r.removed && !r.findingPicture).length;
     const claimed = rows.filter((r) => r.claimed).length;
     const meName = me && (people.find((p) => p.id === me) || {}).name;
 
@@ -830,6 +945,15 @@
       el('h2', { class: 'section-title', text: 'Organizer view' }),
       el('span', { class: 'spacer' }),
       el('button', { class: 'btn small', type: 'button', onclick: downloadCsv, text: 'Download CSV' }),
+      noPicture && pictureSearch ? el('button', { class: 'btn small green', type: 'button', text: `Find missing pictures (${noPicture})`, onclick: async (event) => {
+        event.currentTarget.disabled = true;
+        try {
+          const { queued } = await api('/api/admin/find-pictures', { method: 'POST', admin: true });
+          toast(`Looking for ${plural(queued, 'picture')}. They'll appear as they're found.`);
+          setTimeout(renderAdmin, 6000);
+        } catch (err) { toast(err.message, true); }
+        renderAdmin();
+      } }) : null,
       el('button', { class: 'btn small green', type: 'button', onclick: renderAdmin, text: 'Refresh' }),
       el('button', { class: 'btn small green', type: 'button', onclick: leaveAdmin, text: 'Back to the wishlist' }),
       el('button', { class: 'btn small green', type: 'button', onclick: () => { setAdminToken(null); leaveAdmin(); }, text: 'Lock' }));

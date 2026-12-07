@@ -72,7 +72,7 @@ const REQUEST_HEADERS = {
   'accept-encoding': 'gzip, deflate, br',
 };
 
-function requestOnce(urlObj, { deadline, maxBytes }) {
+function requestOnce(urlObj, { deadline, maxBytes, want = 'page' }) {
   return new Promise((resolve, reject) => {
     const mod = urlObj.protocol === 'https:' ? https : http;
     const remaining = Math.max(1, deadline - Date.now());
@@ -84,7 +84,8 @@ function requestOnce(urlObj, { deadline, maxBytes }) {
         return resolve({ status, redirect: res.headers.location });
       }
       const type = String(res.headers['content-type'] || '');
-      if (type && !/text\/html|application\/xhtml|text\/plain/i.test(type)) {
+      const wrongKind = want === 'image' ? !/^image\//i.test(type) : type && !/text\/html|application\/xhtml|text\/plain/i.test(type);
+      if (wrongKind) {
         clearTimeout(timer);
         req.destroy();
         return resolve({ status, body: '', contentType: type });
@@ -102,7 +103,8 @@ function requestOnce(urlObj, { deadline, maxBytes }) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ status, body: Buffer.concat(chunks).toString('utf8'), contentType: type });
+        const bytes = Buffer.concat(chunks);
+        resolve({ status, body: want === 'image' ? bytes : bytes.toString('utf8'), contentType: type, cut: size >= maxBytes });
       };
       stream.on('data', (chunk) => {
         if (settled) return;
@@ -122,12 +124,12 @@ function requestOnce(urlObj, { deadline, maxBytes }) {
 }
 
 /** Fetch a public page, following a few redirects. Returns { finalUrl, status, body }. */
-async function fetchPage(url, { timeoutMs = 10000, maxBytes = 3 * 1024 * 1024, maxRedirects = 5 } = {}) {
+async function fetchPage(url, { timeoutMs = 10000, maxBytes = 3 * 1024 * 1024, maxRedirects = 5, want = 'page' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let current = new URL(url);
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     checkTarget(current);
-    const res = await requestOnce(current, { deadline, maxBytes });
+    const res = await requestOnce(current, { deadline, maxBytes, want });
     if (res.redirect) {
       current = new URL(res.redirect, current);
       continue;
@@ -137,4 +139,19 @@ async function fetchPage(url, { timeoutMs = 10000, maxBytes = 3 * 1024 * 1024, m
   throw new Error('That link redirected too many times.');
 }
 
-module.exports = { fetchPage, isBlockedAddress, checkTarget };
+/**
+ * Download a product picture from a public website, with the same safety rules as
+ * pages. Returns { buffer, ext } for a whole JPEG, PNG or WebP of at most 6 MB,
+ * or null for anything else (a page, a cut-off file, an unknown format).
+ */
+async function fetchImage(url, { timeoutMs = 12000, maxBytes = 6 * 1024 * 1024 } = {}) {
+  const res = await fetchPage(url, { timeoutMs, maxBytes, want: 'image' });
+  const buffer = res.body;
+  if (res.status >= 400 || !Buffer.isBuffer(buffer) || buffer.length < 64 || res.cut) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { buffer, ext: 'jpg' };
+  if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { buffer, ext: 'png' };
+  if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') return { buffer, ext: 'webp' };
+  return null;
+}
+
+module.exports = { fetchPage, fetchImage, isBlockedAddress, checkTarget };

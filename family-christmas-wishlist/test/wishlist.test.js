@@ -26,7 +26,7 @@ delete process.env.TREE_MONTHLY_LOOKUP_LIMIT;
 delete process.env.TREE_MONTHLY_SEARCH_LIMIT;
 delete process.env.ANTHROPIC_API_KEY;
 
-const { app, trees } = require('../server');
+const { app, trees, picturesIdle } = require('../server');
 const store = trees.get('Testfam'); // the first family's tree; most tests run against it
 const TREE_DIR = path.join(DATA_DIR, 'trees', 'testfam');
 const { Store } = require('../lib/store');
@@ -35,6 +35,9 @@ const { extractJson } = require('../lib/ai');
 const { isBlockedAddress } = require('../lib/safeFetch');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+// A real (if tiny) PNG, padded past the 64-byte minimum a downloaded picture must have.
+const BIG_PNG = Buffer.concat([Buffer.from(PNG.split(',')[1], 'base64'), Buffer.alloc(80)]);
 
 const PRODUCT_PAGE = `<!doctype html><html><head>
 <title>Stand Mixer 5qt | Shoply</title>
@@ -85,6 +88,16 @@ test.before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   shopServer = http.createServer((req, res) => {
     if (req.url === '/short') { res.writeHead(302, { location: '/stand-mixer-5qt/p/12345' }); return res.end(); }
+    if (req.url === '/img/gift.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(BIG_PNG); }
+    if (req.url === '/img/fake.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end('<html>not a picture</html>'.repeat(10)); }
+    if (req.url === '/picture-page') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(`<title>Cozy Socks | Sockshop</title><meta property="og:image" content="http://${req.headers.host}/img/gift.png">`);
+    }
+    if (req.url === '/amazon-style') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(`<title>Amazon.com : Robot Check</title><img id="landingImage" data-old-hires="https://m.media-amazon.example/I/abc.jpg" src="x.jpg">`);
+    }
     if (req.url.startsWith('/wall')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<title>Robot Check</title>'); }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(PRODUCT_PAGE);
@@ -230,6 +243,7 @@ test('wishes: idea, link and photo all save; bad input is refused', async () => 
 });
 
 test('THE SURPRISE RULE: owners never receive claim info about their own wishes', async () => {
+  await picturesIdle(); // let background picture checks settle so the before/after views compare fairly
   const before = (await call('/api/state', { as: sess.nana })).text;
 
   const claimed = await call(`/api/items/${ids.slippers}/claim`, { method: 'POST', as: sess.sue });
@@ -263,6 +277,7 @@ test('claims: not your own, no double claims, only the claimer can undo', async 
 });
 
 test('gift buyers: price search only for gifts you claimed, never shown to the owner', async () => {
+  await picturesIdle(); // let background picture checks settle so the before/after views compare fairly
   const ownerBefore = (await call('/api/state', { as: sess.nana })).text;
   const ask = (as, mode) => call(`/api/items/${ids.slippers}/price-check`, { method: 'POST', as, body: { mode } });
 
@@ -300,6 +315,7 @@ test('gift buyers: price search only for gifts you claimed, never shown to the o
 });
 
 test('editing: only the owner; removing a claimed wish looks the same to the owner', async () => {
+  await picturesIdle(); // let background picture checks settle so the before/after views compare fairly
   assert.equal((await call(`/api/items/${ids.mixer}`, { method: 'PATCH', as: sess.pop, body: { viewer: ids.nana, title: 'Hacked' } })).status, 403);
   const edit = await call(`/api/items/${ids.mixer}`, { method: 'PATCH', as: sess.nana, body: { title: 'Red stand mixer', notes: 'Red please' } });
   assert.equal(edit.json.item.title, 'Red stand mixer');
@@ -611,7 +627,81 @@ test('upgrade: a wishlist from before trees moves into its own tree, intact', ()
   fs.rmSync(old, { recursive: true, force: true });
 });
 
+test('pictures: every wish gets one, however it was added', async () => {
+  const waitForPicture = async (id) => { await picturesIdle(); return store.item(id); };
+
+  // A typed idea: Claude's search finds a product page, and its picture is copied here.
+  process.env.MOCK_PICTURE_PAGES = `${shop}/wall/nothing-here,${shop}/picture-page`;
+  const idea = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'idea', title: 'Cozy socks' } });
+  assert.equal(idea.json.item.findingPicture, true, 'the page is told a picture is on its way');
+  const found = await waitForPicture(idea.json.item.id);
+  assert.match(found.imageFile, /^[a-f0-9]+\.png$/);
+  assert.equal(found.pictureFrom, `${shop}/picture-page`, 'the first page without a picture is skipped');
+  const served = await fetch(`${base}/uploads/testfam/${found.imageFile}`);
+  assert.equal(served.status, 200);
+  assert.ok(!(await call('/api/state', { as: sess.nana })).json.items.find((i) => i.id === idea.json.item.id).findingPicture);
+  delete process.env.MOCK_PICTURE_PAGES;
+
+  // A link: the picture comes from the shop's own page, with no search needed.
+  const link = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'link', title: 'Socks', url: `${shop}/picture-page` } });
+  const fromLink = await waitForPicture(link.json.item.id);
+  assert.match(fromLink.imageFile, /\.png$/);
+  assert.equal(fromLink.pictureFrom, 'link');
+
+  // Something that isn't really a picture is never saved; with no search available the wish keeps its gift icon.
+  const fake = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'link', title: 'Odd', url: `${shop}/wall/x`, imageUrl: `${shop}/img/fake.png` } });
+  const noPicture = await waitForPicture(fake.json.item.id);
+  assert.equal(noPicture.imageFile, '');
+
+  // The owner can remove a picture, add their own, or ask for one to be found.
+  const id = link.json.item.id;
+  const oldFile = fromLink.imageFile;
+  assert.equal((await call(`/api/items/${id}`, { method: 'PATCH', as: sess.pop, body: { removeImage: true } })).status, 403);
+  await call(`/api/items/${id}`, { method: 'PATCH', as: sess.nana, body: { removeImage: true } });
+  assert.equal(store.item(id).imageFile, '');
+  assert.ok(!fs.existsSync(path.join(TREE_DIR, 'uploads', oldFile)), 'the old picture file is deleted');
+  const own = await call(`/api/items/${id}`, { method: 'PATCH', as: sess.nana, body: { image: PNG } });
+  assert.match(own.json.item.image, /^\/uploads\/testfam\/[a-f0-9]+\.png$/);
+  assert.equal(store.item(id).pictureFrom, 'owner');
+  await call(`/api/items/${id}`, { method: 'PATCH', as: sess.nana, body: { removeImage: true, findPicture: true } });
+  assert.match((await waitForPicture(id)).imageFile, /\.png$/, '"Find one for me" looks again');
+  assert.equal((await call(`/api/items/${id}`, { method: 'PATCH', as: sess.nana, body: { image: 'data:image/png;base64,AAAA' } })).status, 400);
+
+  // Amazon-style pages: the main product photo is read even when the page hides its title.
+  const { parsePage: parse } = require('../lib/linkPreview');
+  assert.equal(parse('<title>Robot Check</title><img id="landingImage" data-old-hires="https://m.media-amazon.example/I/abc.jpg">', 'https://www.amazon.com/x').image, 'https://m.media-amazon.example/I/abc.jpg');
+
+  // The organizer can look for every missing picture at once.
+  process.env.MOCK_PICTURE_PAGES = `${shop}/picture-page`;
+  const bulk = await call('/api/admin/find-pictures', { method: 'POST', token: admin });
+  assert.ok(bulk.json.queued >= 1);
+  await picturesIdle();
+  assert.match(store.item(fake.json.item.id).imageFile, /\.png$/);
+  assert.equal((await call('/api/admin/find-pictures', { method: 'POST' })).status, 401);
+  delete process.env.MOCK_PICTURE_PAGES;
+  for (const wish of [idea, link, fake]) await call(`/api/items/${wish.json.item.id}`, { method: 'DELETE', as: sess.nana });
+
+  // Wishes from before this feature: on start-up, linked ones get their picture free, without a search.
+  const { catchUpOldPictures } = require('../server');
+  const before = store.data.tree.usage ? store.data.tree.usage.lookups : 0;
+  const old = { id: 'oldlink0000000a', personId: ids.pop, title: 'Old socks', url: `${shop}/picture-page`, price: '', notes: '', imageUrl: '', imageFile: '', source: 'link', createdAt: '2026-11-20T00:00:00.000Z', claim: null };
+  const oldIdea = { ...old, id: 'oldidea0000000b', title: 'Old idea', url: '', source: 'idea' };
+  store.data.items.push(old, oldIdea);
+  process.env.MOCK_PICTURE_PAGES = `${shop}/picture-page`; // would be used if it searched; it must not
+  catchUpOldPictures();
+  await picturesIdle();
+  delete process.env.MOCK_PICTURE_PAGES;
+  assert.match(store.item(old.id).imageFile, /\.png$/, 'an old linked wish gets its picture');
+  assert.equal(store.item(oldIdea.id).imageFile, '', 'an old typed idea waits for the organizer button');
+  assert.equal(store.data.tree.usage ? store.data.tree.usage.lookups : 0, before, 'start-up never uses Claude');
+  catchUpOldPictures();
+  assert.equal((await call('/api/state', { as: sess.pop })).json.items.filter((i) => i.findingPicture).length, 0, 'checked wishes are not checked again');
+  store.data.items = store.data.items.filter((i) => i.id !== old.id && i.id !== oldIdea.id);
+  await store.save();
+});
+
 test('persistence: lists, PINs and signed-in devices survive a restart', async () => {
+  await picturesIdle();
   await store.save();
   const reopened = new Store(TREE_DIR);
   assert.deepEqual(reopened.data, JSON.parse(JSON.stringify(store.data)));

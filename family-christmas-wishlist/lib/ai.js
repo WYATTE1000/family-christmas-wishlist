@@ -298,4 +298,39 @@ async function priceSearch(item) {
   return { summary: str(parsed.summary, 300), offers, alternatives };
 }
 
-module.exports = { available, readPhoto, lookupLink, priceAtLink, priceSearch, extractJson, MODEL };
+// -------------------------------------------------------------- pictures --------
+
+/** Whether the picture search can run. (In tests it only runs when given pages to return.) */
+const canFindPictures = () => (MOCK ? Boolean(process.env.MOCK_PICTURE_PAGES) : available());
+
+/**
+ * Finds web pages for this product so the app can take its picture from them.
+ * Returns up to 4 addresses, and only ones the search actually returned, never
+ * addresses Claude made up. The pictures themselves are read from those pages.
+ */
+async function findProductPages(item) {
+  if (MOCK) return String(process.env.MOCK_PICTURE_PAGES || '').split(',').filter(Boolean);
+  const content = await run({
+    model: MODEL,
+    max_tokens: 2000,
+    tools: [searchTool(3)],
+    messages: [{
+      role: 'user',
+      content: [
+        'Find web pages that show a picture of this exact product, so it can be shown on a Christmas wishlist.',
+        describeItem(item),
+        'Prefer the product\'s own page at the maker\'s store or a large retailer. Avoid search results pages, category pages, videos and articles.',
+        'Finish with only a JSON object: {"pages": ["", ""]} listing up to 4 page addresses, best first, taken from your search results.',
+        UNTRUSTED,
+      ].join('\n'),
+    }],
+  }, 60000);
+  const parsed = extractJson(textOf(content)) || {};
+  const seen = searchedUrls(content);
+  return (Array.isArray(parsed.pages) ? parsed.pages : [])
+    .map(safeLink)
+    .filter((url) => url && seen.urls.has(canonical(url)))
+    .slice(0, 4);
+}
+
+module.exports = { available, readPhoto, lookupLink, priceAtLink, priceSearch, canFindPictures, findProductPages, extractJson, MODEL };

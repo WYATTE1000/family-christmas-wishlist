@@ -11,6 +11,7 @@ const express = require('express');
 const { newId } = require('./lib/store');
 const { Trees, checkTreeName } = require('./lib/trees');
 const { previewLink, normalizeUrl, slugTitle } = require('./lib/linkPreview');
+const { fetchImage } = require('./lib/safeFetch');
 const ai = require('./lib/ai');
 
 // ------------------------------------------------------------ settings --------
@@ -28,8 +29,8 @@ const HOST_PASSCODE = (process.env.HOST_PASSCODE || '').trim() || ADMIN_PASSCODE
 const AI_DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT) || 300;
 const AI_LINK_FALLBACK = process.env.AI_LINK_FALLBACK !== '0';
 // Monthly Claude allowance given to each new tree. Editable per tree on the host page.
-const TREE_LOOKUP_LIMIT = envNumber('TREE_MONTHLY_LOOKUP_LIMIT', 450);
-const TREE_SEARCH_LIMIT = envNumber('TREE_MONTHLY_SEARCH_LIMIT', 70);
+const TREE_LOOKUP_LIMIT = envNumber('TREE_MONTHLY_LOOKUP_LIMIT', 150);
+const TREE_SEARCH_LIMIT = envNumber('TREE_MONTHLY_SEARCH_LIMIT', 40);
 const DEFAULT_TITLE = 'Family Christmas Wishlist';
 const MAX_TREES = 200;
 const MAX_PEOPLE = 200;
@@ -162,12 +163,16 @@ const signInLimit = limiter(15 * 60 * 1000, 60);
 const aiDay = { date: '', count: 0 };
 /** Protects the Anthropic bill: per-visitor and whole-site daily caps on public AI calls. */
 function aiAllowed(req) {
-  const today = new Date().toISOString().slice(0, 10);
-  if (aiDay.date !== today) { aiDay.date = today; aiDay.count = 0; }
-  if (aiDay.count >= AI_DAILY_LIMIT) return false;
+  if (!aiDayHasRoom()) return false;
   if (!aiLimit(req.ip)) return false;
   aiDay.count += 1;
   return true;
+}
+
+function aiDayHasRoom() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (aiDay.date !== today) { aiDay.date = today; aiDay.count = 0; }
+  return aiDay.count < AI_DAILY_LIMIT;
 }
 
 function limitWrites(req, res, next) {
@@ -245,6 +250,7 @@ function itemFor(store, item, viewerId) {
     source: item.source,
     createdAt: item.createdAt,
   };
+  if (pictureJobs.has(`${store.key}:${item.id}`)) out.findingPicture = true;
   if (viewerId && viewerId !== item.personId) {
     // Shoppers learn that a gift is taken, and whether it is theirs, but not who took it.
     // Nobody is shown the buyer's name, the organizer included.
@@ -516,6 +522,7 @@ tree.post('/items', photoJson, limitWrites, requirePerson, wrap(async (req, res)
   }
   store.data.items.push(item);
   await store.save();
+  if (!item.imageFile) findPicture(store, item);
   res.status(201).json({ item: itemFor(store, item, person.id) });
 }));
 
@@ -527,15 +534,30 @@ function ownedItem(req, res) {
   return item;
 }
 
-tree.patch('/items/:id', smallJson, limitWrites, requirePerson, wrap(async (req, res) => {
+tree.patch('/items/:id', photoJson, limitWrites, requirePerson, wrap(async (req, res) => {
   const { store } = req;
   const item = ownedItem(req, res);
   if (!item) return;
   const fields = readItemFields(req.body);
   if ('title' in fields && !fields.title) return fail(res, 400, 'Give this wish a name so everyone knows what it is.');
   if (fields.urlInvalid) return fail(res, 400, "That link doesn't look like a web address. Fix it or clear it.");
+  let image = null;
+  if (req.body.image) {
+    image = decodeImage(req.body.image);
+    if (!image) return fail(res, 400, "That photo couldn't be saved. Try a different photo or a screenshot.");
+  }
+  const linkChanged = 'url' in fields && fields.url !== item.url;
   for (const key of ['title', 'price', 'notes', 'url']) if (key in fields) item[key] = fields[key];
+  if (image || req.body.removeImage === true) {
+    // The owner's own picture replaces whatever was there, including one we found.
+    await store.removeImage(item.imageFile);
+    item.imageFile = image ? await store.saveImage(image.buffer, image.ext) : '';
+    item.imageUrl = '';
+    item.pictureFrom = image ? 'owner' : '';
+  }
   await store.save();
+  // "Find one for me", or a new link on a wish that has no picture yet.
+  if (!item.imageFile && (req.body.findPicture === true || (linkChanged && item.url))) findPicture(store, item);
   res.json({ item: itemFor(store, item, item.personId) });
 }));
 
@@ -677,6 +699,7 @@ function adminRows(store, viewerId) {
       claimed: own ? undefined : Boolean(item.claim),
       claimedAt: own ? undefined : item.claim ? item.claim.at : '',
       lastCheck: item.lastCheck || null,
+      findingPicture: pictureJobs.has(`${store.key}:${item.id}`) || undefined,
     };
   });
 }
@@ -689,6 +712,7 @@ tree.get('/admin/items', requireAdmin, (req, res) => {
     rows: adminRows(store, viewer ? viewer.id : ''),
     people: store.data.people.map(publicPerson),
     priceSearch: ai.available(),
+    pictureSearch: ai.canFindPictures(),
   });
 });
 
@@ -732,6 +756,14 @@ tree.delete('/admin/items/:id', requireAdmin, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+/** Looks for a picture for every wish that doesn't have one yet. */
+tree.post('/admin/find-pictures', requireAdmin, (req, res) => {
+  const { store } = req;
+  const missing = store.data.items.filter((item) => !item.removedAt && !item.imageFile);
+  for (const item of missing) findPicture(store, item);
+  res.json({ queued: missing.length });
+});
+
 /** The organizer adds a name ahead of time; its owner picks the PIN on their first visit. */
 tree.post('/admin/people', smallJson, requireAdmin, wrap(async (req, res) => {
   const { store } = req;
@@ -769,6 +801,119 @@ tree.delete('/admin/people/:id', requireAdmin, wrap(async (req, res) => {
   await store.save();
   res.json({ ok: true, removedItems: theirs.length });
 }));
+
+// ---------------------------------------------------------------- pictures -----
+
+/*
+ * Every wish should have a picture, however it was added. After a wish is saved
+ * without a photo, this runs in the background, trying in order:
+ *   1. a picture the shop's page gave us (from "Paste a link"): keep our own copy,
+ *      so it still shows if the shop later moves or blocks it;
+ *   2. the wish's own link: read the picture off that page;
+ *   3. a Claude web search for the product, then the picture from the first real
+ *      product page it finds. This counts as one lookup against the tree's
+ *      monthly allowance.
+ * The page polls while a picture is on its way and shows it when it arrives.
+ */
+const pictureJobs = new Set(); // "tree:item" while queued or running
+const pictureQueue = [];
+let picturesRunning = 0;
+const PICTURES_AT_ONCE = 2;
+
+/** Queues a picture search. `search: false` only uses the wish's own picture and link, never Claude. */
+function findPicture(store, item, { search = true } = {}) {
+  const key = `${store.key}:${item.id}`;
+  if (pictureJobs.has(key)) return;
+  pictureJobs.add(key);
+  pictureQueue.push({ store, itemId: item.id, key, search });
+  pumpPictures();
+}
+
+/*
+ * Wishes added before pictures were found automatically: on start-up, each one
+ * without a saved picture gets its shop picture copied, or one read from its
+ * link. This never uses Claude, so it costs nothing; the organizer's "Find
+ * missing pictures" button searches for the rest.
+ */
+function catchUpOldPictures() {
+  let queued = 0;
+  for (const store of trees.all()) {
+    for (const item of store.data.items) {
+      if (item.removedAt || item.imageFile || item.pictureCheckedAt || !(item.imageUrl || item.url)) continue;
+      findPicture(store, item, { search: false });
+      queued += 1;
+    }
+  }
+  if (queued) console.log(`Checking ${queued} older ${queued === 1 ? 'wish' : 'wishes'} for a picture`);
+}
+
+function pumpPictures() {
+  while (picturesRunning < PICTURES_AT_ONCE && pictureQueue.length) {
+    const job = pictureQueue.shift();
+    picturesRunning += 1;
+    pictureFor(job.store, job.itemId, job.search)
+      .catch((err) => console.warn('Picture search failed:', err.message))
+      .finally(() => {
+        pictureJobs.delete(job.key);
+        picturesRunning -= 1;
+        pumpPictures();
+      });
+  }
+}
+
+/** Resolves once no picture search is queued or running (used by the tests). */
+async function picturesIdle() {
+  while (pictureJobs.size) await new Promise((r) => setTimeout(r, 25));
+}
+
+async function downloadPicture(url) {
+  if (!url) return null;
+  try { return await fetchImage(url); } catch { return null; }
+}
+
+async function pictureFor(store, itemId, search = true) {
+  const snapshot = store.item(itemId);
+  if (!snapshot || snapshot.imageFile || snapshot.removedAt) return;
+  let picture = null;
+  let from = '';
+  let remote = '';
+
+  if (snapshot.imageUrl) {
+    picture = await downloadPicture(snapshot.imageUrl);
+    if (picture) from = 'link';
+    // If the shop's picture won't download, it has probably stopped showing for
+    // people too, so carry on and look for another.
+  }
+  if (!picture && snapshot.url) {
+    const page = await previewLink(snapshot.url).catch(() => null);
+    if (page && page.image && page.image !== snapshot.imageUrl) {
+      remote = page.image;
+      picture = await downloadPicture(page.image);
+      from = 'link';
+    }
+  }
+  if (!picture && !remote && search && ai.canFindPictures() && withinAllowance(store, 'lookups') && aiDayHasRoom()) {
+    aiDay.count += 1;
+    countUse(store, 'lookups');
+    const pages = await ai.findProductPages(snapshot);
+    for (const url of pages) {
+      const page = await previewLink(url).catch(() => null);
+      if (!page || !page.image) continue;
+      picture = await downloadPicture(page.image);
+      if (picture) { from = url; break; }
+    }
+  }
+
+  // The wish may have changed or gone while we were looking.
+  const live = store.item(itemId);
+  if (!live || live.imageFile || live.removedAt) return;
+  live.pictureCheckedAt = new Date().toISOString(); // so start-up doesn't check it again
+  if (!picture && !remote) { await store.save(); return; }
+  if (picture) live.imageFile = await store.saveImage(picture.buffer, picture.ext);
+  if (remote) live.imageUrl = remote;
+  live.pictureFrom = from;
+  await store.save();
+}
 
 // Price checks can take a minute, longer than some hosts allow one request to stay
 // open, so they run as background jobs that the page polls.
@@ -1072,6 +1217,7 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 });
 
 if (require.main === module) {
+  catchUpOldPictures();
   app.listen(PORT, () => {
     const all = trees.all();
     console.log(`Family Christmas Wishlist is running on port ${PORT}`);
@@ -1083,4 +1229,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, trees, DEFAULT_TREE };
+module.exports = { app, trees, DEFAULT_TREE, picturesIdle, catchUpOldPictures };
