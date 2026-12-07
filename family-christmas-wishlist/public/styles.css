@@ -415,6 +415,42 @@ body[data-screen="admin"] #app { max-width: 1240px; }
 
 /* ------------------------------------------------ everyone's lists ------- */
 
+.budget-card {
+  margin-bottom: 16px;
+  padding: 16px;
+  border-radius: 18px;
+  background: var(--eggnog);
+  color: var(--ink);
+  display: grid;
+  gap: 10px;
+}
+.budget-top { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 20px; }
+.budget-label { font-weight: 700; color: var(--ink-soft); }
+.budget-total { font-family: var(--display); font-weight: 800; font-size: 2.4rem; line-height: 1; color: var(--fir); font-variant-numeric: tabular-nums; }
+.budget-field { display: grid; gap: 4px; }
+.budget-field label { font-weight: 700; color: var(--ink-soft); }
+.budget-field input {
+  width: 150px;
+  min-height: 52px;
+  padding: 10px 12px;
+  border: 2px solid var(--eggnog-line);
+  border-radius: 12px;
+  background: var(--snow);
+  color: var(--ink);
+  font-size: 1.2rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.budget-field input:focus { outline: none; border-color: var(--fir); box-shadow: 0 0 0 3px rgba(31, 107, 79, 0.25); }
+.budget-bar { height: 14px; border-radius: 999px; background: var(--eggnog-line); overflow: hidden; }
+.budget-bar span { display: block; height: 100%; width: 0; border-radius: 999px; background: repeating-linear-gradient(-45deg, var(--fir) 0 10px, var(--fir-bright) 10px 20px); transition: width 0.3s ease; }
+.budget-bar.over span { background: repeating-linear-gradient(-45deg, var(--cranberry) 0 10px, var(--cranberry-deep) 10px 20px); }
+.budget-status { font-weight: 700; font-size: 1.1rem; }
+.budget-status.under { color: var(--fir); }
+.budget-status.over { color: var(--cranberry-deep); }
+.budget-note { color: var(--ink-soft); font-size: 0.98rem; }
+@media (prefers-reduced-motion: reduce) { .budget-bar span { transition: none; } }
+
 .how-claims {
   background: rgba(255, 255, 255, 0.1);
   border-radius: 16px;

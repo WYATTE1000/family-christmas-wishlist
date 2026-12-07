@@ -401,8 +401,8 @@
    * the count and says "Show", and a strip under it says how many are hidden.
    * With no wishes there is nothing to fold, so the ribbon is a plain heading.
    */
-  function foldingSection(key, className, name, count, words, body) {
-    const countText = count ? plural(count, words[0], words[1]) : '';
+  function foldingSection(key, className, name, count, words, body, extra = '') {
+    const countText = count ? plural(count, words[0], words[1]) + (extra ? `, ${extra}` : '') : '';
     if (!count) {
       return el('section', { class: className },
         el('h3', { class: 'gift-tag-heading' }, el('span', { class: 'gift-tag' }, el('span', { class: 'gift-tag-name', text: name }))),
@@ -521,13 +521,87 @@
     }
     const people = state.people.filter((p) => mine.some((item) => item.personId === p.id)).sort((a, b) => a.name.localeCompare(b.name));
     return el('div', null, title,
+      budgetCard(mine),
       el('p', { class: 'how-claims', text: "These are the gifts you've claimed. Tap a button to look up current prices. The people they're for can't see any of this." }),
       state.features && state.features.priceSearch ? null : el('p', { class: 'note buy-note', text: "Searching across shops isn't set up yet, so only “Check price” on linked gifts works for now." }),
       people.map((p) => {
         const gifts = mine.filter((item) => item.personId === p.id);
+        const sub = gifts.reduce((sum, item) => sum + (giftCost(item).amount || 0), 0);
         return foldingSection(`buying:${p.id}`, 'person', `For ${p.name}`, gifts.length, ['gift', 'gifts'],
-          el('ul', { class: 'wishes' }, gifts.map((item) => buyCard(item, p))));
+          el('ul', { class: 'wishes' }, gifts.map((item) => buyCard(item, p))), sub ? money(sub) : '');
       }));
+  }
+
+  /*
+   * The budget. Each claimed gift is counted at the lowest price found for it
+   * (from "Check price" or "Compare shops"), or else the price on the wish. The
+   * budget you set is kept on this device only; nobody else sees it.
+   */
+  const BUDGET_KEY = () => `wishlist.budget.${TREE_KEY}.${me}`;
+
+  function priceNumber(text) {
+    const m = /\d[\d,]*(?:\.\d{1,2})?/.exec(String(text || ''));
+    if (!m) return null;
+    const n = parseFloat(m[0].replace(/,/g, ''));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function money(n) {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n);
+  }
+
+  /** What a claimed gift is expected to cost, and where that number came from. */
+  function giftCost(item) {
+    const best = item.priceCheck && item.priceCheck.best;
+    const found = best ? priceNumber(best.priceText) : null;
+    if (found) return { amount: found, from: 'found' };
+    const listed = priceNumber(item.price);
+    return listed ? { amount: listed, from: 'listed' } : { amount: null, from: '' };
+  }
+
+  function budgetCard(mine) {
+    const costs = mine.map((item) => ({ item, ...giftCost(item) }));
+    const total = costs.reduce((sum, c) => sum + (c.amount || 0), 0);
+    const priced = costs.filter((c) => c.amount);
+    const unpriced = costs.filter((c) => !c.amount);
+    const usedFound = priced.some((c) => c.from === 'found');
+    let saved = '';
+    try { saved = localStorage.getItem(BUDGET_KEY()) || ''; } catch { /* private mode */ }
+
+    const input = el('input', { id: 'budget', type: 'text', inputmode: 'decimal', maxlength: '9', autocomplete: 'off', placeholder: 'Set one', value: saved ? money(Number(saved)).replace('.00', '') : '' });
+    const status = el('p', { class: 'budget-status' });
+    const bar = el('div', { class: 'budget-bar', 'aria-hidden': 'true' }, el('span'));
+
+    function update() {
+      const budget = priceNumber(input.value);
+      bar.hidden = !budget;
+      if (!budget) { status.textContent = 'Set a budget to see how much is left.'; status.className = 'budget-status'; return; }
+      const left = budget - total;
+      status.textContent = left >= 0 ? `${money(left)} left of ${money(budget)}` : `${money(-left)} over your ${money(budget)} budget`;
+      status.className = `budget-status ${left >= 0 ? 'under' : 'over'}`;
+      bar.firstChild.style.width = `${Math.min(100, (total / budget) * 100)}%`;
+      bar.classList.toggle('over', left < 0);
+    }
+    input.addEventListener('input', update);
+    input.addEventListener('change', () => {
+      const budget = priceNumber(input.value);
+      try { if (budget) localStorage.setItem(BUDGET_KEY(), String(budget)); else localStorage.removeItem(BUDGET_KEY()); } catch { /* private mode */ }
+      if (budget) input.value = money(budget).replace('.00', '');
+    });
+    update();
+
+    return el('section', { class: 'budget-card', 'aria-label': 'Your gift budget' },
+      el('div', { class: 'budget-top' },
+        el('div', null,
+          el('p', { class: 'budget-label', text: 'Expected total' }),
+          el('p', { class: 'budget-total', text: money(total) })),
+        el('div', { class: 'budget-field' },
+          el('label', { for: 'budget', text: 'My budget' }), input)),
+      bar, status,
+      el('p', { class: 'budget-note', text:
+        `${plural(priced.length, 'gift')} counted` +
+        (usedFound ? ', at the lowest price found where you searched' : ', at their listed prices') + '.' +
+        (unpriced.length ? ` No price yet for ${unpriced.map((c) => c.item.title.length > 32 ? `${c.item.title.slice(0, 30)}…` : c.item.title).join(', ')}. Try “Find best price” on ${unpriced.length === 1 ? 'it' : 'them'}.` : '') }));
   }
 
   function buyCard(item, owner) {
