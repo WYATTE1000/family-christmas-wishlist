@@ -884,8 +884,15 @@ async function pictureFor(store, itemId, search = true) {
     // If the shop's picture won't download, it has probably stopped showing for
     // people too, so carry on and look for another.
   }
+  const avoid = [];
+  const log = [];
+  if (snapshot.imageUrl && !picture) log.push('shop picture would not download');
   if (!picture && snapshot.url) {
     const page = await previewLink(snapshot.url).catch(() => null);
+    if (!page || !page.image) {
+      log.push(`no picture from ${new URL(snapshot.url).hostname}${page && page.blocked ? ' (it refused us)' : ''}`);
+      try { avoid.push(new URL(snapshot.url).hostname.replace(/^www\./, '')); } catch { /* ignore */ }
+    }
     if (page && page.image && page.image !== snapshot.imageUrl) {
       remote = page.image;
       picture = await downloadPicture(page.image);
@@ -895,14 +902,21 @@ async function pictureFor(store, itemId, search = true) {
   if (!picture && !remote && search && ai.canFindPictures() && withinAllowance(store, 'lookups') && aiDayHasRoom()) {
     aiDay.count += 1;
     countUse(store, 'lookups');
-    const pages = await ai.findProductPages(snapshot);
+    const pages = await ai.findProductPages(snapshot, avoid);
+    log.push(`search found ${pages.length} usable ${pages.length === 1 ? 'page' : 'pages'}`);
     for (const url of pages) {
       const page = await previewLink(url).catch(() => null);
-      if (!page || !page.image) continue;
+      if (!page || !page.image) { log.push(`nothing on ${new URL(url).hostname}`); continue; }
       picture = await downloadPicture(page.image);
       if (picture) { from = url; break; }
+      log.push(`picture on ${new URL(url).hostname} would not download`);
     }
+  } else if (!picture && !remote && search) {
+    log.push(!ai.canFindPictures() ? 'search is off (no API key)' : !withinAllowance(store, 'lookups') ? "this tree's monthly lookups are used up" : 'daily lookup limit reached');
   }
+  // One line per wish in the server log, so a missing picture can be explained.
+  const result = picture ? `saved a picture from ${from === 'link' ? 'its link' : new URL(from).hostname}` : remote ? 'showing the shop picture' : 'no picture found';
+  console.log(`Picture for "${snapshot.title.slice(0, 50)}" (/${store.key}): ${[...log, result].join('; ')}`);
 
   // The wish may have changed or gone while we were looking.
   const live = store.item(itemId);

@@ -649,7 +649,7 @@ test('pictures: every wish gets one, however it was added', async () => {
   assert.equal(fromLink.pictureFrom, 'link');
 
   // Something that isn't really a picture is never saved; with no search available the wish keeps its gift icon.
-  const fake = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'link', title: 'Odd', url: `${shop}/wall/x`, imageUrl: `${shop}/img/fake.png` } });
+  const fake = await call('/api/items', { method: 'POST', as: sess.nana, body: { source: 'link', title: 'Odd', url: `${shop.replace('127.0.0.1', '127.0.0.2')}/wall/x`, imageUrl: `${shop}/img/fake.png` } });
   const noPicture = await waitForPicture(fake.json.item.id);
   assert.equal(noPicture.imageFile, '');
 
@@ -678,6 +678,11 @@ test('pictures: every wish gets one, however it was added', async () => {
   await picturesIdle();
   assert.match(store.item(fake.json.item.id).imageFile, /\.png$/);
   assert.equal((await call('/api/admin/find-pictures', { method: 'POST' })).status, 401);
+  delete process.env.MOCK_PICTURE_PAGES;
+
+  // The search never suggests a site that refuses us: Amazon, or the wish's own blocked shop.
+  process.env.MOCK_PICTURE_PAGES = `https://www.amazon.com/dp/X,${shop.replace('127.0.0.1', '127.0.0.2')}/p,${shop}/picture-page`;
+  assert.deepEqual(await require('../lib/ai').findProductPages({ title: 'x' }, ['127.0.0.2']), [`${shop}/picture-page`]);
   delete process.env.MOCK_PICTURE_PAGES;
   for (const wish of [idea, link, fake]) await call(`/api/items/${wish.json.item.id}`, { method: 'DELETE', as: sess.nana });
 

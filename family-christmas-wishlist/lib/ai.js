@@ -308,8 +308,13 @@ const canFindPictures = () => (MOCK ? Boolean(process.env.MOCK_PICTURE_PAGES) : 
  * Returns up to 4 addresses, and only ones the search actually returned, never
  * addresses Claude made up. The pictures themselves are read from those pages.
  */
-async function findProductPages(item) {
-  if (MOCK) return String(process.env.MOCK_PICTURE_PAGES || '').split(',').filter(Boolean);
+// Sites that turn away automated visitors, so a page there never yields a picture.
+const BLOCKS_US = ['amazon.', 'a.co', 'amzn.', 'walmart.', 'ebay.', 'etsy.'];
+const blocksUs = (host, avoid) => BLOCKS_US.some((b) => host === b || host.startsWith(b) || host.includes(`.${b}`)) || avoid.some((a) => host === a || host.endsWith(`.${a}`));
+const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase(); } catch { return ''; } };
+
+async function findProductPages(item, avoid = []) {
+  if (MOCK) return String(process.env.MOCK_PICTURE_PAGES || '').split(',').filter(Boolean).filter((url) => !blocksUs(hostOf(url), avoid));
   const content = await run({
     model: MODEL,
     max_tokens: 2000,
@@ -319,7 +324,8 @@ async function findProductPages(item) {
       content: [
         'Find web pages that show a picture of this exact product, so it can be shown on a Christmas wishlist.',
         describeItem(item),
-        'Prefer the product\'s own page at the maker\'s store or a large retailer. Avoid search results pages, category pages, videos and articles.',
+        'Prefer the maker\'s own product page, then retailers such as Target, Best Buy, Kohl\'s, REI or the brand\'s other stockists. Avoid search results pages, category pages, videos and articles.',
+        `Do not use Amazon, Walmart, eBay or Etsy pages${avoid.length ? `, or these sites: ${avoid.join(', ')}` : ''}. They refuse the program that reads the picture.`,
         'Finish with only a JSON object: {"pages": ["", ""]} listing up to 4 page addresses, best first, taken from your search results.',
         UNTRUSTED,
       ].join('\n'),
@@ -329,7 +335,7 @@ async function findProductPages(item) {
   const seen = searchedUrls(content);
   return (Array.isArray(parsed.pages) ? parsed.pages : [])
     .map(safeLink)
-    .filter((url) => url && seen.urls.has(canonical(url)))
+    .filter((url) => url && seen.urls.has(canonical(url)) && !blocksUs(hostOf(url), avoid))
     .slice(0, 4);
 }
 
